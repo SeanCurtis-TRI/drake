@@ -1,15 +1,21 @@
 #include "drake/geometry/meshcat_visualizer.h"
 
 #include <algorithm>
+#include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <variant>
+#include <vector>
 
 #include <fmt/format.h>
 
 #include "drake/common/extract_double.h"
 #include "drake/common/overloaded.h"
+#include "drake/common/text_logging.h"
 #include "drake/geometry/meshcat_graphviz.h"
 #include "drake/geometry/meshcat_internal.h"
 #include "drake/geometry/proximity/polygon_to_triangle_mesh.h"
@@ -19,6 +25,105 @@
 
 namespace drake {
 namespace geometry {
+namespace {
+
+/* Tracks the meaning of each element of the Meshcat scene tree that a
+MeshcatVisualizer populates, so that we can detect when two semantically
+different things (e.g., the frame of a body named "a" in the default model
+instance and the model instance named "a") would share a single Meshcat path.
+
+Every element is one of a few kinds. A frame or geometry element is owned by
+its FrameId or GeometryId. A scope element (e.g., the model instance "m" in the
+path "m/body") has no owner; it merely groups its children, so any number of
+frames or geometries can share it. */
+class MeshcatPathRegistry {
+ public:
+  enum class Kind { kScope, kFrame, kGeometry };
+
+  struct Claim {
+    Kind kind{};
+    std::variant<std::monostate, FrameId, GeometryId> owner;
+    // A human-readable description used in warnings, e.g., "frame 'm::a'".
+    std::string description;
+  };
+
+  /* The outcome of a failed claim. */
+  struct Collision {
+    // The path at which the collision occurred (`relative_path` or one of its
+    // ancestors).
+    std::string path;
+    // The claim that already occupies `path`.
+    Claim existing;
+  };
+
+  /* Claims the path formed by appending `relative_path` to `base`. The final
+  segment of `relative_path` is claimed as `leaf` and each intermediate segment
+  is claimed as a scope. Empty segments (e.g., from "a//b") are ignored, just as
+  Meshcat ignores them.
+
+  The claim succeeds if, for every segment, the path is either unclaimed or
+  already claimed compatibly: scopes are compatible with scopes, and frames or
+  geometries are compatible only with themselves (same kind and owner). On
+  success, all segments are recorded and the full path is written to
+  `claimed_path` (if not null). On failure, nothing is recorded and the first
+  collision is returned. */
+  std::optional<Collision> TryClaim(std::string_view base,
+                                    std::string_view relative_path,
+                                    const Claim& leaf,
+                                    std::string* claimed_path = nullptr) {
+    // Build the path of each segment.
+    std::vector<std::string> paths;
+    std::string path(base);
+    while (!relative_path.empty()) {
+      const size_t loc = internal::FindMeshcatPathSeparator(relative_path);
+      const std::string_view segment = relative_path.substr(0, loc);
+      if (!segment.empty()) {
+        path = fmt::format("{}/{}", path, segment);
+        paths.push_back(path);
+      }
+      if (loc == std::string_view::npos) break;
+      relative_path.remove_prefix(loc + 1);
+    }
+    if (paths.empty()) {
+      // The name has no non-empty segments (e.g., "::"); it would resolve to
+      // `base` itself.
+      return Collision{
+          .path = std::string(base),
+          .existing = Claim{.kind = Kind::kScope,
+                            .owner = std::monostate{},
+                            .description = "its parent (its name is empty)"}};
+    }
+
+    const Claim scope{.kind = Kind::kScope,
+                      .owner = std::monostate{},
+                      .description = "the scope of " + leaf.description};
+    // Check every segment before recording any of them.
+    for (size_t i = 0; i < paths.size(); ++i) {
+      const Claim& wanted = (i + 1 == paths.size()) ? leaf : scope;
+      const auto iter = claims_.find(paths[i]);
+      if (iter != claims_.end() && !AreCompatible(iter->second, wanted)) {
+        return Collision{.path = paths[i], .existing = iter->second};
+      }
+    }
+    for (size_t i = 0; i < paths.size(); ++i) {
+      const Claim& wanted = (i + 1 == paths.size()) ? leaf : scope;
+      claims_.emplace(paths[i], wanted);
+    }
+    if (claimed_path != nullptr) {
+      *claimed_path = paths.back();
+    }
+    return std::nullopt;
+  }
+
+ private:
+  static bool AreCompatible(const Claim& a, const Claim& b) {
+    return a.kind == b.kind && (a.kind == Kind::kScope || a.owner == b.owner);
+  }
+
+  std::map<std::string, Claim> claims_;
+};
+
+}  // namespace
 
 template <typename T>
 MeshcatVisualizer<T>::MeshcatVisualizer(
@@ -258,20 +363,71 @@ void MeshcatVisualizer<T>::SetObjects(
 
   surface_velocity_geometries_.clear();
 
+  // Two things that mean different things can end up with the same Meshcat
+  // path (e.g., a body "a" in the default model instance and a body "b" in the
+  // model instance "a" need "a" to be both a frame and a scope). Meshcat can't
+  // distinguish them, so we claim each path in the registry before using it.
+  // When a claim fails, we warn and omit the claimant (and everything attached
+  // to it). Claims are made in a fixed order so the outcome is deterministic:
+  // all frames first (in FrameId order, regardless of whether they have any
+  // geometry for this visualizer's role, so that every visualizer agrees on
+  // which frames are omitted), then geometries (in GeometryId order).
+  MeshcatPathRegistry registry;
+  const auto warn_about = [this](
+                              const MeshcatPathRegistry::Claim& claimant,
+                              const MeshcatPathRegistry::Collision& collision) {
+    std::string message = fmt::format(
+        "MeshcatVisualizer (prefix '{}'): {} cannot be visualized; it requires "
+        "the Meshcat path '{}', which is already used by {}. It (and anything "
+        "attached to it) will be omitted from the visualization.",
+        params_.prefix, claimant.description, collision.path,
+        collision.existing.description);
+    if (reported_path_collisions_.insert(message).second) {
+      log()->warn(message);
+    }
+  };
+
+  std::vector<FrameId> frame_ids = inspector.GetAllFrameIds();
+  std::sort(frame_ids.begin(), frame_ids.end());
+
+  // Pass 1: claim the paths of the frames.
   // TODO(SeanCurtis-TRI): Mimic the full tree structure in SceneGraph.
   // SceneGraph supports arbitrary hierarchies of frames just like Meshcat.
   // This code is arbitrarily flattening it because the current SceneGraph API
   // is insufficient to support walking the tree.
-  for (FrameId frame_id : inspector.GetAllFrameIds()) {
+  std::map<FrameId, std::string> frame_paths;
+  for (FrameId frame_id : frame_ids) {
+    if (frame_id == inspector.world_frame_id()) {
+      frame_paths[frame_id] = params_.prefix;
+      continue;
+    }
     // MultibodyPlant declares frames with SceneGraph using "::". We replace
     // those with `/` here to expose the full tree to Meshcat. Any "/" (or "\")
     // within a name is escaped so that it doesn't introduce spurious nesting.
-    const std::string frame_path =
-        frame_id == inspector.world_frame_id()
-            ? params_.prefix
-            : fmt::format("{}/{}", params_.prefix,
-                          internal::ScopedNameToMeshcatPath(
-                              inspector.GetName(frame_id)));
+    const MeshcatPathRegistry::Claim claim{
+        .kind = MeshcatPathRegistry::Kind::kFrame,
+        .owner = frame_id,
+        .description = fmt::format("frame '{}' (from source '{}')",
+                                   inspector.GetName(frame_id),
+                                   inspector.GetOwningSourceName(frame_id))};
+    std::string frame_path;
+    if (const auto collision = registry.TryClaim(
+            params_.prefix,
+            internal::ScopedNameToMeshcatPath(inspector.GetName(frame_id)),
+            claim, &frame_path)) {
+      warn_about(claim, *collision);
+      continue;
+    }
+    frame_paths[frame_id] = std::move(frame_path);
+  }
+
+  // Pass 2: claim the paths of the geometries and send them to Meshcat.
+  for (FrameId frame_id : frame_ids) {
+    const auto frame_path_iter = frame_paths.find(frame_id);
+    if (frame_path_iter == frame_paths.end()) {
+      continue;  // The frame was omitted, so are all of its geometries.
+    }
+    const std::string& frame_path = frame_path_iter->second;
 
     const MeshcatVisualizerSurfaceVelocityData* surface_velocity_data = nullptr;
     if (const auto it = surface_velocity_data_.find(frame_id);
@@ -279,8 +435,12 @@ void MeshcatVisualizer<T>::SetObjects(
       surface_velocity_data = &it->second;
     }
 
+    std::vector<GeometryId> geometry_ids =
+        inspector.GetGeometries(frame_id, params_.role);
+    std::sort(geometry_ids.begin(), geometry_ids.end());
+
     bool frame_has_any_geometry = false;
-    for (GeometryId geom_id : inspector.GetGeometries(frame_id, params_.role)) {
+    for (GeometryId geom_id : geometry_ids) {
       const GeometryProperties& properties =
           *inspector.GetProperties(geom_id, params_.role);
       if (properties.HasProperty("meshcat", "accepting")) {
@@ -295,7 +455,6 @@ void MeshcatVisualizer<T>::SetObjects(
       // We'll turn scoped names into meshcat paths.
       const std::string geometry_name =
           internal::TransformGeometryName(geom_id, inspector);
-      std::string path = fmt::format("{}/{}", frame_path, geometry_name);
       const Rgba rgba = properties.GetPropertyOrDefault("phong", "diffuse",
                                                         params_.default_color);
       const std::string diffuse_map = properties.GetPropertyOrDefault(
@@ -303,58 +462,86 @@ void MeshcatVisualizer<T>::SetObjects(
 
       // The "object" will typically be the geometry's shape. But, for the
       // proximity role, we prefer, first, the hydroelastic surface if
-      // available, or, second, the convex hull. Record if we've used one of
-      // those proxies.
-      bool geometry_already_set = false;
-      bool is_a_deformable_geometry = inspector.IsDeformableGeometry(geom_id);
+      // available, or, second, the convex hull. We decide what to send (and
+      // therefore where to put it) before claiming its path and sending it.
+      std::function<void(const std::string&)> set_object;
+      const bool is_a_deformable_geometry =
+          inspector.IsDeformableGeometry(geom_id);
 
       if constexpr (std::is_same_v<T, double>) {
         if (params_.show_hydroelastic) {
           auto maybe_mesh = inspector.maybe_get_hydroelastic_mesh(geom_id);
           std::visit<void>(
-              overloaded{[](std::monostate) {},
-                         [&](const TriangleSurfaceMesh<double>* mesh) {
-                           DRAKE_DEMAND(mesh != nullptr);
-                           meshcat_->SetObject(path, *mesh, rgba);
-                           geometry_already_set = true;
-                         },
-                         [&](const VolumeMesh<double>* mesh) {
-                           DRAKE_DEMAND(!is_a_deformable_geometry);
-                           DRAKE_DEMAND(mesh != nullptr);
-                           meshcat_->SetObject(
-                               path, ConvertVolumeToSurfaceMesh(*mesh), rgba);
-                           geometry_already_set = true;
-                         }},
+              overloaded{
+                  [](std::monostate) {},
+                  [&](const TriangleSurfaceMesh<double>* mesh) {
+                    DRAKE_DEMAND(mesh != nullptr);
+                    set_object = [this, mesh, &rgba](const std::string& path) {
+                      meshcat_->SetObject(path, *mesh, rgba);
+                    };
+                  },
+                  [&](const VolumeMesh<double>* mesh) {
+                    DRAKE_DEMAND(!is_a_deformable_geometry);
+                    DRAKE_DEMAND(mesh != nullptr);
+                    set_object = [this, mesh, &rgba](const std::string& path) {
+                      meshcat_->SetObject(
+                          path, ConvertVolumeToSurfaceMesh(*mesh), rgba);
+                    };
+                  }},
               maybe_mesh);
         }
       }
 
       // For non-deformables, proximity role favors convex hulls if available.
       if (const PolygonSurfaceMesh<double>* hull = nullptr;
-          (!geometry_already_set) && (params_.role == Role::kProximity) &&
+          (!set_object) && (params_.role == Role::kProximity) &&
           (!is_a_deformable_geometry) &&  // Use convex hull for non-deformables
           (hull = inspector.GetConvexHull(geom_id))) {
-        // Convert polygonal surface mesh to triangle surface mesh.
-        const TriangleSurfaceMesh<double> tri_hull =
-            internal::MakeTriangleFromPolygonMesh(*hull);
-        meshcat_->SetObject(path, tri_hull, rgba);
-        geometry_already_set = true;
+        set_object = [this, hull, &rgba](const std::string& path) {
+          // Convert polygonal surface mesh to triangle surface mesh.
+          meshcat_->SetObject(
+              path, internal::MakeTriangleFromPolygonMesh(*hull), rgba);
+        };
       }
 
-      if (!geometry_already_set) {
-        // Test if this geometry is a deformable geometry that we want to
-        // visualize. For now, we only accept deformable geometry imported from
-        // a .vtk extension.
-        if (is_a_deformable_geometry) {
-          path = fmt::format("{}/{}/{}", frame_path, "deformable_geometries",
-                             geometry_name);
-
-          RegisterDeformable(query_object, geom_id);
-        } else {
-          // Fall back to the geometry's shape.
+      // Test if this geometry is a deformable geometry that we want to
+      // visualize. For now, we only accept deformable geometry imported from
+      // a .vtk extension. Deformables are placed in their own sub-tree.
+      const bool register_deformable = !set_object && is_a_deformable_geometry;
+      if (!set_object && !register_deformable) {
+        // Fall back to the geometry's shape.
+        set_object = [this, &inspector, geom_id, &rgba,
+                      &diffuse_map](const std::string& path) {
           meshcat_->SetObject(path, inspector.GetShape(geom_id), rgba,
                               diffuse_map);
-        }
+        };
+      }
+
+      const MeshcatPathRegistry::Claim claim{
+          .kind = MeshcatPathRegistry::Kind::kGeometry,
+          .owner = geom_id,
+          .description =
+              fmt::format("geometry '{}' (from source '{}', on frame '{}')",
+                          inspector.GetName(geom_id),
+                          inspector.GetOwningSourceName(geom_id),
+                          frame_id == inspector.world_frame_id()
+                              ? std::string("world")
+                              : inspector.GetName(frame_id))};
+      std::string path;
+      if (const auto collision = registry.TryClaim(
+              frame_path,
+              register_deformable
+                  ? fmt::format("deformable_geometries/{}", geometry_name)
+                  : geometry_name,
+              claim, &path)) {
+        warn_about(claim, *collision);
+        continue;
+      }
+
+      if (register_deformable) {
+        RegisterDeformable(query_object, geom_id);
+      } else {
+        set_object(path);
       }
 
       if (!is_a_deformable_geometry) {

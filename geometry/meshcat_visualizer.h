@@ -3,6 +3,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -82,6 +83,17 @@ consider:
       apply in a continuous, periodic manner. Failure to do this can cause
       unexpected visual artifacts (e.g., inappropriate portions of texture data
       appearing on the conveyor belt surface, seams, etc.).
+
+Each frame and geometry is placed in Meshcat at a path derived from its name
+(see @ref meshcat_path "Meshcat paths"): "::" scope delimiters become "/" and
+any "/" within a name is escaped. For example, the body "b" in the model
+instance "m" becomes "<prefix>/m/b". It is possible for two different things to
+require the same path. For example, the body "a" in the default model instance
+is placed at "<prefix>/a", but the bodies of a model instance named "a" are
+also placed under "<prefix>/a". Meshcat cannot tell them apart, so when
+%MeshcatVisualizer detects such a collision, it logs a warning and omits the
+later frame (in registration order), along with its geometries, from the
+visualization. Frames take precedence over geometries.
 
 @warning MeshcatVisualizer does not support Context-per-thread parallelism.
 This is because of limitations in both Meshcat and MeshcatVisualizer.
@@ -290,6 +302,11 @@ class MeshcatVisualizer final : public systems::LeafSystem<T> {
    version_.  This is only for efficiency; it does not represent undeclared
    state. */
   mutable std::map<FrameId, std::string> dynamic_frames_{};
+
+  /* The warnings we've already reported about colliding Meshcat paths (see
+   SetObjects()), so that each is only reported once, even though SetObjects()
+   runs again whenever the geometry version changes. */
+  mutable std::set<std::string> reported_path_collisions_{};
 
   /* Store a colored surface mesh for each discrete component of a deformable
    geometry's visible geometry. */

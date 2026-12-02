@@ -26,6 +26,7 @@
 #include "drake/systems/analysis/simulator.h"
 #include "drake/systems/framework/bus_value.h"
 #include "drake/systems/framework/diagram_builder.h"
+#include "drake/systems/primitives/constant_value_source.h"
 #include "drake/systems/primitives/constant_vector_source.h"
 
 namespace drake {
@@ -820,6 +821,97 @@ GTEST_TEST(MeshcatVisualizerTest, SlashInNames) {
   EXPECT_TRUE(
       CompareMatrices(GetTransformMatrix(*meshcat, R"(/drake/visualizer/a\/b)"),
                       (X_WA * X_AB).GetAsMatrix4(), kTol));
+}
+
+// When two different things require the same Meshcat path, the later one (in
+// registration order, frames before geometries) is omitted, along with
+// everything attached to it. Here, the body "a" in the default model instance
+// claims the path "a" first. These all collide with it:
+//   - The body "b" in the model instance "a" needs "a" as a scope.
+//   - A frame named "a" from another geometry source.
+//   - An anchored geometry named "a" (attached to the world frame).
+GTEST_TEST(MeshcatVisualizerTest, PathCollisions) {
+  auto meshcat = std::make_shared<Meshcat>();
+
+  systems::DiagramBuilder<double> builder;
+  auto [plant, scene_graph] = AddMultibodyPlantSceneGraph(&builder, 0.0);
+  const auto M =
+      multibody::SpatialInertia<double>::SolidBoxWithMass(1.0, 0.1, 0.1, 0.1);
+  const Eigen::Vector4d red(1, 0, 0, 1);
+  const math::RigidTransformd I;
+  const auto& a = plant.AddRigidBody("a", M);
+  plant.RegisterVisualGeometry(a, I, Box(0.1, 0.1, 0.1), "box_a", red);
+  const multibody::ModelInstanceIndex model_a = plant.AddModelInstance("a");
+  const auto& b = plant.AddRigidBody("b", model_a, M);
+  plant.RegisterVisualGeometry(b, I, Box(0.1, 0.1, 0.1), "box_b", red);
+  plant.Finalize();
+
+  const SourceId source_id = scene_graph.RegisterSource("other");
+  const FrameId other_frame_id =
+      scene_graph.RegisterFrame(source_id, GeometryFrame("a"));
+  auto sphere = std::make_unique<GeometryInstance>(I, Sphere(0.1), "sphere");
+  sphere->set_illustration_properties(IllustrationProperties());
+  scene_graph.RegisterGeometry(source_id, other_frame_id, std::move(sphere));
+  auto anchored = std::make_unique<GeometryInstance>(I, Sphere(0.1), "a");
+  anchored->set_illustration_properties(IllustrationProperties());
+  scene_graph.RegisterAnchoredGeometry(source_id, std::move(anchored));
+  // The other source's frame must be posed; place it far from body "a".
+  FramePoseVector<double> poses;
+  const math::RigidTransformd X_WO(Eigen::Vector3d(0, 0, 5));
+  poses.set_value(other_frame_id, X_WO);
+  const auto& pose_source = *builder.AddSystem<systems::ConstantValueSource>(
+      Value<FramePoseVector<double>>(poses));
+  builder.Connect(pose_source.get_output_port(0),
+                  scene_graph.get_source_pose_port(source_id));
+
+  MeshcatVisualizer<double>::AddToBuilder(&builder, scene_graph, meshcat);
+  auto diagram = builder.Build();
+  auto context = diagram->CreateDefaultContext();
+  diagram->ForcedPublish(*context);
+
+  // Body "a" is visualized.
+  EXPECT_TRUE(meshcat->HasPath("/drake/visualizer/a/box_a"));
+  EXPECT_TRUE(
+      CompareMatrices(GetTransformMatrix(*meshcat, "/drake/visualizer/a"),
+                      math::RigidTransformd().GetAsMatrix4()));
+  // Body "b" of model instance "a" (and its geometry) is omitted.
+  EXPECT_FALSE(meshcat->HasPath("/drake/visualizer/a/b"));
+  // So is the other source's frame "a" and its geometry.
+  EXPECT_FALSE(meshcat->HasPath("/drake/visualizer/a/sphere"));
+  // And the anchored geometry "a" (which would have put an object at "a").
+  EXPECT_TRUE(meshcat->GetPackedObject("/drake/visualizer/a").empty());
+}
+
+// The precedence depends on registration order: here, the model instance "a"
+// is registered (with its body "b") before the default model instance's body
+// "a", so it's the body "a" that gets omitted.
+GTEST_TEST(MeshcatVisualizerTest, PathCollisionsOrder) {
+  auto meshcat = std::make_shared<Meshcat>();
+
+  systems::DiagramBuilder<double> builder;
+  auto [plant, scene_graph] = AddMultibodyPlantSceneGraph(&builder, 0.0);
+  const auto M =
+      multibody::SpatialInertia<double>::SolidBoxWithMass(1.0, 0.1, 0.1, 0.1);
+  const Eigen::Vector4d red(1, 0, 0, 1);
+  const math::RigidTransformd I;
+  const multibody::ModelInstanceIndex model_a = plant.AddModelInstance("a");
+  const auto& b = plant.AddRigidBody("b", model_a, M);
+  plant.RegisterVisualGeometry(b, I, Box(0.1, 0.1, 0.1), "box_b", red);
+  const auto& a =
+      plant.AddRigidBody("a", multibody::default_model_instance(), M);
+  plant.RegisterVisualGeometry(a, I, Box(0.1, 0.1, 0.1), "box_a", red);
+  plant.Finalize();
+
+  MeshcatVisualizer<double>::AddToBuilder(&builder, scene_graph, meshcat);
+  auto diagram = builder.Build();
+  auto context = diagram->CreateDefaultContext();
+  diagram->ForcedPublish(*context);
+
+  EXPECT_TRUE(meshcat->HasPath("/drake/visualizer/a/b/a/box_b"));
+  EXPECT_FALSE(meshcat->HasPath("/drake/visualizer/a/box_a"));
+  // The scope "a" has no transform of its own; only body "a" would have set
+  // one.
+  EXPECT_TRUE(meshcat->GetPackedTransform("/drake/visualizer/a").empty());
 }
 
 // Use geometry properties to control which geometry is shown.

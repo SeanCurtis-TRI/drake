@@ -857,6 +857,7 @@ drake_cc_googletest(
         "//multibody/plant",
         "//systems/analysis:simulator",
         "//systems/framework:bus_value",
+        "//systems/primitives:constant_value_source",
         "//systems/primitives:constant_vector_source",
         "@msgpack_internal//:msgpack",
     ],
