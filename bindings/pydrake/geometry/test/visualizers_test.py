@@ -520,6 +520,9 @@ class TestGeometryVisualizers(unittest.TestCase):
         copy.copy(params)
         vis = mut.MeshcatVisualizer_[T](meshcat=meshcat, params=params)
         vis.Delete()
+        # Nothing has been published, so there are no paths.
+        self.assertIsNone(vis.GetPath(frame_id=mut.FrameId.get_new_id()))
+        self.assertIsNone(vis.GetPath(geometry_id=mut.GeometryId.get_new_id()))
         self.assertIsInstance(vis.query_object_input_port(), InputPort_[T])
         # This port should exist, no matter how the system is constructed.
         self.assertIsInstance(

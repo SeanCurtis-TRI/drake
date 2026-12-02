@@ -192,6 +192,26 @@ void MeshcatVisualizer<T>::Delete() const {
 }
 
 template <typename T>
+std::optional<std::string> MeshcatVisualizer<T>::GetPath(
+    FrameId frame_id) const {
+  // Nothing is in Meshcat before the first publish or after Delete().
+  if (!version_.has_value()) return std::nullopt;
+  const auto iter = frame_paths_.find(frame_id);
+  if (iter == frame_paths_.end()) return std::nullopt;
+  return iter->second;
+}
+
+template <typename T>
+std::optional<std::string> MeshcatVisualizer<T>::GetPath(
+    GeometryId geometry_id) const {
+  // Nothing is in Meshcat before the first publish or after Delete().
+  if (!version_.has_value()) return std::nullopt;
+  const auto iter = geometries_.find(geometry_id);
+  if (iter == geometries_.end()) return std::nullopt;
+  return iter->second;
+}
+
+template <typename T>
 MeshcatAnimation* MeshcatVisualizer<T>::StartRecording(
     bool set_transforms_while_recording) {
   if (params_.publish_period > 0.0) {
@@ -362,6 +382,7 @@ void MeshcatVisualizer<T>::SetObjects(
   geometries_.swap(geometries_to_delete);
 
   surface_velocity_geometries_.clear();
+  frame_paths_.clear();
 
   // Two things that mean different things can end up with the same Meshcat
   // path (e.g., a body "a" in the default model instance and a body "b" in the
@@ -565,6 +586,9 @@ void MeshcatVisualizer<T>::SetObjects(
       }
     }
 
+    if (frame_has_any_geometry) {
+      frame_paths_[frame_id] = frame_path;
+    }
     if (frame_has_any_geometry && (frame_id != inspector.world_frame_id())) {
       dynamic_frames_[frame_id] = frame_path;
       frames_to_delete.erase(frame_id);  // Don't delete this one.

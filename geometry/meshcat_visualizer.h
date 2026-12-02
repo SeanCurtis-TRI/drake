@@ -147,6 +147,42 @@ class MeshcatVisualizer final : public systems::LeafSystem<T> {
    to determine whether this should be called on initialization. */
   void Delete() const;
 
+  /** Returns the Meshcat path of the frame with the given `frame_id`: the path
+   under which this visualizer places the frame's geometries and to which it
+   applies the frame's pose. The path begins with this visualizer's prefix (see
+   MeshcatVisualizerParams::prefix), so it can be passed directly to Meshcat
+   methods (e.g., Meshcat::SetProperty()). For the world frame, the path is the
+   prefix itself.
+
+   Returns std::nullopt if this visualizer doesn't visualize the frame: the
+   frame is unknown, it has no geometry that this visualizer shows (given its
+   role and "accepting" criteria), or its path collides with that of something
+   else and it has been omitted (see the class documentation).
+
+   @note Paths only exist after this visualizer has published: they are
+   computed when it first publishes, and again whenever it publishes a new
+   SceneGraph geometry version. Before the first publish (and after Delete(),
+   until the next publish), this returns std::nullopt for every frame. */
+  std::optional<std::string> GetPath(FrameId frame_id) const;
+
+  /** Returns the Meshcat path of the geometry with the given `geometry_id`.
+   Meshcat places the geometry's shape at "<path>/<object>" (see
+   @ref meshcat_path "Meshcat paths"). The path begins with this visualizer's
+   prefix (see MeshcatVisualizerParams::prefix), so it can be passed directly to
+   Meshcat methods (e.g., Meshcat::SetProperty()).
+
+   Returns std::nullopt if this visualizer doesn't visualize the geometry: the
+   geometry is unknown, it doesn't have this visualizer's role, it doesn't
+   satisfy the "accepting" criteria, or its path (or that of its frame) collides
+   with that of something else and it has been omitted (see the class
+   documentation).
+
+   @note Paths only exist after this visualizer has published: they are
+   computed when it first publishes, and again whenever it publishes a new
+   SceneGraph geometry version. Before the first publish (and after Delete(),
+   until the next publish), this returns std::nullopt for every geometry. */
+  std::optional<std::string> GetPath(GeometryId geometry_id) const;
+
   /** Convenience function that calls Meshcat::StartRecording on the underlying
    Meshcat object, with `frames_per_second = 1 / publish_period` (or the
    default period if `publish_period` is zero); refer to
@@ -302,6 +338,11 @@ class MeshcatVisualizer final : public systems::LeafSystem<T> {
    version_.  This is only for efficiency; it does not represent undeclared
    state. */
   mutable std::map<FrameId, std::string> dynamic_frames_{};
+
+  /* The paths of all frames that have at least one visualized geometry
+   (including the world frame, unlike dynamic_frames_), reported by GetPath().
+   It is coupled with the version_, like dynamic_frames_. */
+  mutable std::map<FrameId, std::string> frame_paths_{};
 
   /* The warnings we've already reported about colliding Meshcat paths (see
    SetObjects()), so that each is only reported once, even though SetObjects()

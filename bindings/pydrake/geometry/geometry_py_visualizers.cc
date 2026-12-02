@@ -3,6 +3,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -137,6 +138,11 @@ void DefineMeshcatVisualizer(py::module_ m, T) {
             // `meshcat` is a shared_ptr, so does not need a keep_alive.
             cls_doc.ctor.doc)
         .def("Delete", &Class::Delete, cls_doc.Delete.doc)
+        .def("GetPath", py::overload_cast<FrameId>(&Class::GetPath, py::const_),
+            py::arg("frame_id"), cls_doc.GetPath.doc_1args_frame_id)
+        .def("GetPath",
+            py::overload_cast<GeometryId>(&Class::GetPath, py::const_),
+            py::arg("geometry_id"), cls_doc.GetPath.doc_1args_geometry_id)
         .def("StartRecording", &Class::StartRecording,
             py::arg("set_transforms_while_recording") = true,
             py_rvp::reference_internal, cls_doc.StartRecording.doc)

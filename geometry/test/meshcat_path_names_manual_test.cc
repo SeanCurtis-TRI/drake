@@ -2,6 +2,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include <gflags/gflags.h>
@@ -179,8 +180,9 @@ int do_main() {
 
   MeshcatVisualizerParams illustration_params;
   illustration_params.prefix = "illustration";
-  MeshcatVisualizer<double>::AddToBuilder(&builder, scene_graph, meshcat,
-                                          illustration_params);
+  const MeshcatVisualizer<double>& illustration =
+      MeshcatVisualizer<double>::AddToBuilder(&builder, scene_graph, meshcat,
+                                              illustration_params);
   MeshcatVisualizerParams proximity_params;
   proximity_params.role = Role::kProximity;
   proximity_params.prefix = "proximity";
@@ -283,6 +285,29 @@ row 4). Contact forces between the blocks and the ground are drawn under
 "contact_forces"; their names combine the two bodies' names (e.g.,
 "ground/plane+a/b").
 )""";
+
+  // Initialization published the scene, so the paths are now available.
+  std::cout << "The illustration paths reported by "
+               "MeshcatVisualizer::GetPath(), in their escaped form (as passed "
+               "to Meshcat); \"<none>\" marks an omitted frame or geometry:\n";
+  const SceneGraphInspector<double>& inspector = scene_graph.model_inspector();
+  for (multibody::BodyIndex i(1); i < plant.num_bodies(); ++i) {
+    const RigidBody<double>& body = plant.get_body(i);
+    const FrameId frame_id = plant.GetBodyFrameIdOrThrow(i);
+    const std::optional<std::string> frame_path =
+        illustration.GetPath(frame_id);
+    std::cout << fmt::format("  frame '{}': {}\n", inspector.GetName(frame_id),
+                             frame_path.value_or("<none>"));
+    for (const GeometryId geometry_id :
+         plant.GetVisualGeometriesForBody(body)) {
+      const std::optional<std::string> geometry_path =
+          illustration.GetPath(geometry_id);
+      std::cout << fmt::format("    geometry '{}': {}\n",
+                               inspector.GetName(geometry_id),
+                               geometry_path.value_or("<none>"));
+    }
+  }
+
   std::cout << "Open " << meshcat->web_url() << " to view the scene.\n";
 
   const std::string kStop = "Stop simulation";

@@ -823,6 +823,71 @@ GTEST_TEST(MeshcatVisualizerTest, SlashInNames) {
                       (X_WA * X_AB).GetAsMatrix4(), kTol));
 }
 
+// GetPath() reports where frames and geometries were placed in Meshcat, but
+// only after the visualizer has published (and not after Delete()).
+GTEST_TEST(MeshcatVisualizerTest, GetPath) {
+  auto meshcat = std::make_shared<Meshcat>();
+
+  systems::DiagramBuilder<double> builder;
+  auto [plant, scene_graph] = AddMultibodyPlantSceneGraph(&builder, 0.0);
+  const auto M =
+      multibody::SpatialInertia<double>::SolidBoxWithMass(1.0, 0.1, 0.1, 0.1);
+  const Eigen::Vector4d red(1, 0, 0, 1);
+  const math::RigidTransformd I;
+  const auto& a = plant.AddRigidBody("a", M);
+  const GeometryId box_id =
+      plant.RegisterVisualGeometry(a, I, Box(0.1, 0.1, 0.1), "box", red);
+  // A geometry without the illustration role is not visualized.
+  const GeometryId collision_id =
+      plant.RegisterCollisionGeometry(a, I, Box(0.1, 0.1, 0.1), "collision",
+                                      multibody::CoulombFriction<double>());
+  const auto& ab = plant.AddRigidBody("a/b", M);
+  const GeometryId box1_id =
+      plant.RegisterVisualGeometry(ab, I, Box(0.1, 0.1, 0.1), "box/1", red);
+  // A body with no visualized geometry has no path.
+  const auto& c = plant.AddRigidBody("c", M);
+  const GeometryId ground_id = plant.RegisterVisualGeometry(
+      plant.world_body(), I, Box(1, 1, 0.1), "ground", red);
+  plant.Finalize();
+  const auto& visualizer =
+      MeshcatVisualizer<double>::AddToBuilder(&builder, scene_graph, meshcat);
+  auto diagram = builder.Build();
+  auto context = diagram->CreateDefaultContext();
+
+  const FrameId a_id = plant.GetBodyFrameIdOrThrow(a.index());
+  const FrameId ab_id = plant.GetBodyFrameIdOrThrow(ab.index());
+  const FrameId c_id = plant.GetBodyFrameIdOrThrow(c.index());
+  const FrameId world_id = scene_graph.world_frame_id();
+
+  // No paths before the first publish.
+  EXPECT_EQ(visualizer.GetPath(a_id), std::nullopt);
+  EXPECT_EQ(visualizer.GetPath(box_id), std::nullopt);
+
+  diagram->ForcedPublish(*context);
+  EXPECT_EQ(visualizer.GetPath(a_id), "visualizer/a");
+  EXPECT_EQ(visualizer.GetPath(ab_id), R"(visualizer/a\/b)");
+  EXPECT_EQ(visualizer.GetPath(world_id), "visualizer");
+  EXPECT_EQ(visualizer.GetPath(c_id), std::nullopt);
+  EXPECT_EQ(visualizer.GetPath(box_id), "visualizer/a/box");
+  EXPECT_EQ(visualizer.GetPath(box1_id), R"(visualizer/a\/b/box\/1)");
+  EXPECT_EQ(visualizer.GetPath(ground_id), "visualizer/ground");
+  EXPECT_EQ(visualizer.GetPath(collision_id), std::nullopt);
+  // The reported paths are the ones in Meshcat.
+  for (const FrameId id : {a_id, ab_id}) {
+    EXPECT_FALSE(meshcat->GetPackedTransform(*visualizer.GetPath(id)).empty());
+  }
+  for (const GeometryId id : {box_id, box1_id, ground_id}) {
+    EXPECT_FALSE(meshcat->GetPackedObject(*visualizer.GetPath(id)).empty());
+  }
+
+  // No paths after Delete().
+  visualizer.Delete();
+  EXPECT_EQ(visualizer.GetPath(a_id), std::nullopt);
+  EXPECT_EQ(visualizer.GetPath(box_id), std::nullopt);
+  diagram->ForcedPublish(*context);
+  EXPECT_EQ(visualizer.GetPath(a_id), "visualizer/a");
+}
+
 // When two different things require the same Meshcat path, the later one (in
 // registration order, frames before geometries) is omitted, along with
 // everything attached to it. Here, the body "a" in the default model instance
@@ -864,10 +929,18 @@ GTEST_TEST(MeshcatVisualizerTest, PathCollisions) {
   builder.Connect(pose_source.get_output_port(0),
                   scene_graph.get_source_pose_port(source_id));
 
-  MeshcatVisualizer<double>::AddToBuilder(&builder, scene_graph, meshcat);
+  const auto& visualizer =
+      MeshcatVisualizer<double>::AddToBuilder(&builder, scene_graph, meshcat);
   auto diagram = builder.Build();
   auto context = diagram->CreateDefaultContext();
   diagram->ForcedPublish(*context);
+
+  // Only body "a" has a path; the things that collided with it don't.
+  EXPECT_EQ(visualizer.GetPath(plant.GetBodyFrameIdOrThrow(a.index())),
+            "visualizer/a");
+  EXPECT_EQ(visualizer.GetPath(plant.GetBodyFrameIdOrThrow(b.index())),
+            std::nullopt);
+  EXPECT_EQ(visualizer.GetPath(other_frame_id), std::nullopt);
 
   // Body "a" is visualized.
   EXPECT_TRUE(meshcat->HasPath("/drake/visualizer/a/box_a"));

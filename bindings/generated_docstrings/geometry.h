@@ -5623,6 +5623,51 @@ R"""(Convenience function that calls Meshcat∷DeleteRecording on the
 underlying Meshcat object; refer to Meshcat∷DeleteRecording for full
 documentation.)""";
         } DeleteRecording;
+        // Symbol: drake::geometry::MeshcatVisualizer::GetPath
+        struct /* GetPath */ {
+          // Source: drake/geometry/meshcat_visualizer.h
+          const char* doc_1args_frame_id =
+R"""(Returns the Meshcat path of the frame with the given ``frame_id``: the
+path under which this visualizer places the frame's geometries and to
+which it applies the frame's pose. The path begins with this
+visualizer's prefix (see MeshcatVisualizerParams∷prefix), so it can be
+passed directly to Meshcat methods (e.g., Meshcat∷SetProperty()). For
+the world frame, the path is the prefix itself.
+
+Returns std∷nullopt if this visualizer doesn't visualize the frame:
+the frame is unknown, it has no geometry that this visualizer shows
+(given its role and "accepting" criteria), or its path collides with
+that of something else and it has been omitted (see the class
+documentation).
+
+Note:
+    Paths only exist after this visualizer has published: they are
+    computed when it first publishes, and again whenever it publishes
+    a new SceneGraph geometry version. Before the first publish (and
+    after Delete(), until the next publish), this returns std∷nullopt
+    for every frame.)""";
+          // Source: drake/geometry/meshcat_visualizer.h
+          const char* doc_1args_geometry_id =
+R"""(Returns the Meshcat path of the geometry with the given
+``geometry_id``. Meshcat places the geometry's shape at
+"<path>/<object>" (see meshcat_path "Meshcat paths"). The path begins
+with this visualizer's prefix (see MeshcatVisualizerParams∷prefix), so
+it can be passed directly to Meshcat methods (e.g.,
+Meshcat∷SetProperty()).
+
+Returns std∷nullopt if this visualizer doesn't visualize the geometry:
+the geometry is unknown, it doesn't have this visualizer's role, it
+doesn't satisfy the "accepting" criteria, or its path (or that of its
+frame) collides with that of something else and it has been omitted
+(see the class documentation).
+
+Note:
+    Paths only exist after this visualizer has published: they are
+    computed when it first publishes, and again whenever it publishes
+    a new SceneGraph geometry version. Before the first publish (and
+    after Delete(), until the next publish), this returns std∷nullopt
+    for every geometry.)""";
+        } GetPath;
         // Symbol: drake::geometry::MeshcatVisualizer::MeshcatVisualizer<T>
         struct /* ctor */ {
           // Source: drake/geometry/meshcat_visualizer.h
