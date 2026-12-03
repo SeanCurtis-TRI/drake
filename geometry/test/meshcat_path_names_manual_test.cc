@@ -28,7 +28,8 @@ them, so that a reviewer can see how those names are rendered.
 
 The console instructions describe the intended behavior, i.e., with "/" and
 "\" in names escaped (as "\/" and "\\") in Meshcat paths. Without that
-escaping, this scene renders differently (see the instructions).
+escaping, this scene renders differently (see the instructions). For row 4,
+they also describe MeshcatVisualizer detecting and omitting colliding paths.
 
 To test, you must manually run
 `bazel run //geometry:meshcat_path_names_manual_test`, open the printed URL,
@@ -157,6 +158,23 @@ int do_main() {
                                  kPurple.rgba());
   }
 
+  // Row 4: Names whose paths collide with a different kind of thing (a frame
+  // or geometry versus a scope).
+  const ModelInstanceIndex instance_e = plant.AddModelInstance("e");
+  AddBlock(&plant, kDefault, "e", 4, 0, kRed);
+  AddBlock(&plant, instance_e, "f", 4, 1, kOrange);
+  const ModelInstanceIndex instance_nest = plant.AddModelInstance("nest");
+  const ModelInstanceIndex instance_nest_inner =
+      plant.AddModelInstance("nest::inner");
+  AddBlock(&plant, instance_nest, "inner", 4, 2, kGreen);
+  AddBlock(&plant, instance_nest_inner, "k", 4, 3, kCyan);
+  {
+    const RigidBody<double>& body =
+        AddBlock(&plant, kDefault, "v", 4, 4, kBlue, "vis");
+    plant.RegisterVisualGeometry(body, RigidTransformd(Vector3d(0, 0, kSize)),
+                                 Sphere(kSize / 2), "vis::top", kPurple.rgba());
+  }
+
   plant.Finalize();
 
   MeshcatVisualizerParams illustration_params;
@@ -186,11 +204,12 @@ NOTE: These instructions describe the intended behavior, i.e., with "/" and "\"
 in names escaped (as "\/" and "\\") in Meshcat paths. Without that escaping,
 the scene differs: for example, the body "a/b" is drawn nested in the body "a"
 (issue #25303), the first two bodies in row 1 fight over the same path, and the
-scene tree shows each "/" as a level of nesting.
+scene tree shows each "/" as a level of nesting. Row 4 also describes the
+intended behavior of MeshcatVisualizer detecting and omitting colliding paths.
 
 A collection of blocks rests on a gray ground plane. Every model instance, body,
 and geometry is named to stress Meshcat paths. The blocks are laid out in rows,
-from the far row 0 to the near row 3. Each row tests one theme; its blocks are
+from the far row 0 to the near row 4. Each row tests one theme; its blocks are
 listed from left to right, and rows have different numbers of blocks. Every
 visible block should rest flat on the ground.
 
@@ -235,10 +254,34 @@ Row 3 -- slashes and "::" scopes in geometry names. 2 blocks:
   2. body "h": the geometry "box" (blue) and the geometry "deco::top" (a purple
      sphere resting on the box) -> "h" > "box" and "h" > "deco" > "top"
 
+Row 4 -- names whose paths collide with a different kind of thing: a frame
+versus a scope, or a geometry versus a scope. Meshcat paths can't tell them
+apart, so MeshcatVisualizer omits the later claimant (and everything attached
+to it) and logs a warning for each omission in each visualizer (5 in all). An
+omitted body is still simulated: neither its illustration nor its proximity
+geometry is drawn, but its contact forces are. 5 bodies, 3 visible blocks:
+  1. body "e" (red)                            -> "e"
+  2. body "f" in model instance "e"            -> OMITTED: it needs "e" as a
+     scope, but "e" is body 1's frame.
+  3. body "inner" in model instance "nest" (green) -> "nest" > "inner"
+  4. body "k" in model instance "nest::inner"  -> OMITTED: it needs
+     "nest" > "inner" as a scope, but that is body 3's frame.
+  5. body "v": the geometry "vis" (a blue box) -> "v" > "vis"; the geometry
+     "vis::top" (a purple sphere meant to rest on the box) -> OMITTED: it
+     needs "v" > "vis" as a scope, but that is the box.
+  Without collision detection, nothing is omitted or logged: bodies 2 and 4
+  are drawn posed relative to bodies 1 and 3 (floating above the ground and
+  following them when they're dragged), and the sphere is drawn on the box (its
+  pose happens to compose correctly, because the box's pose is the identity).
+  TO BE FIXED: these cases are addressed (omitted with a warning), not fixed.
+  Drawing them requires Meshcat paths that distinguish a scope from a frame or
+  geometry with the same name.
+
 Enable "proximity" in the Meshcat controls to see the collision geometry; it
-should match the illustration geometry. Contact forces between the blocks and
-the ground are drawn under "contact_forces"; their names combine the two
-bodies' names (e.g., "ground/plane+a/b").
+should match the illustration geometry (except for the omitted objects in
+row 4). Contact forces between the blocks and the ground are drawn under
+"contact_forces"; their names combine the two bodies' names (e.g.,
+"ground/plane+a/b").
 )""";
   std::cout << "Open " << meshcat->web_url() << " to view the scene.\n";
 
