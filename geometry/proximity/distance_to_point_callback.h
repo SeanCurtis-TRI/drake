@@ -2,6 +2,7 @@
 
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "drake/common/drake_assert.h"
@@ -178,6 +179,13 @@ int ExtremalAxis(const Vector<U, dim>& p, const Vector<double, dim>& bounds);
 template <int dim, typename T>
 std::tuple<Vector<T, dim>, Vector<T, dim>, bool> ComputeDistanceToBox(
     const Vector<double, dim>& h, const Vector<T, dim>& p_GQ_G);
+
+/* Returns the nearest point p_GN and signed distance gradient grad_G for
+ a query point p_GQ, all in the frame of a cylinder centered at Go with
+ axis Gz. The cylinder spans [-half_length, half_length] along Gz. */
+template <typename T>
+std::pair<Vector3<T>, Vector3<T>> ComputeDistanceToCylinder(
+    double radius, double half_length, const Vector3<T>& p_GQ);
 
 /* A functor to compute signed distance between a point and a geometry. By
  design, one instance should be created for each unique pairing of query point Q

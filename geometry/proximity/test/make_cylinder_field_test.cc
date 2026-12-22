@@ -1,5 +1,7 @@
 #include "drake/geometry/proximity/make_cylinder_field.h"
 
+#include <algorithm>
+#include <cmath>
 #include <limits>
 #include <vector>
 
@@ -88,6 +90,17 @@ GTEST_TEST(MakeCylinderFieldTest, MakeCylinderPressureField) {
       MakeCylinderPressureField<double>(cylinder, &mesh, kElasticModulus);
 
   CheckMinMaxBoundaryValue(pressure_field, kElasticModulus);
+
+  // Check intermediate pressures as well. For this long cylinder the maximum
+  // depth is the radius. A vertex can be closer to either the barrel or a cap.
+  for (int v = 0; v < mesh.num_vertices(); ++v) {
+    const Vector3d& p_CV = mesh.vertex(v);
+    const double depth = std::min(cylinder.radius() - p_CV.head<2>().norm(),
+                                  cylinder.length() / 2.0 - std::abs(p_CV.z()));
+    EXPECT_NEAR(pressure_field.EvaluateAtVertex(v),
+                kElasticModulus * depth / cylinder.radius(),
+                1e-14 * kElasticModulus);
+  }
 }
 
 GTEST_TEST(MakeCylinderFieldTest, MakeCylinderPressureFieldWithMaLong) {

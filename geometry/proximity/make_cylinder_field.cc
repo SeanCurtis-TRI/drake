@@ -7,7 +7,6 @@
 #include "drake/common/default_scalars.h"
 #include "drake/common/eigen_types.h"
 #include "drake/geometry/proximity/distance_to_point_callback.h"
-#include "drake/geometry/proximity/fcl_backend.h"
 #include "drake/geometry/proximity/volume_to_surface_mesh.h"
 
 namespace drake {
@@ -40,21 +39,10 @@ VolumeMeshFieldLinear<T, T> MakeCylinderPressureField(
 
   std::vector<T> pressure_values;
   pressure_values.reserve(mesh_C->num_vertices());
-  // TODO(DamrongGuoy): The following three const variables (unused_id,
-  //  identity, and fcl_cylinder) are needed for applying DistanceToPoint
-  //  functor in the for loop. They are awkward to use here and introduce an
-  //  unnecessary dependency on FCL. In the future, we should either refactor
-  //  the distance-to-boundary calculation or use a different calculation (for
-  //  example, offset-based distance).
-  const GeometryId unused_id;
-  const auto identity = math::RigidTransform<T>::Identity();
-  const FclBackend::Cylinder fcl_cylinder(radius, length);
-  for (const Vector3<T>& vertex : mesh_C->vertices()) {
-    // V is a vertex of the cylinder mesh with frame C.
-    const Vector3<T>& r_CV = vertex;
-    point_distance::DistanceToPoint<T, FclBackend> signed_distance_functor(
-        unused_id, identity, r_CV);
-    const T signed_distance = signed_distance_functor(fcl_cylinder).distance;
+  for (const Vector3<T>& r_CV : mesh_C->vertices()) {
+    const auto [r_CN, grad_C] =
+        point_distance::ComputeDistanceToCylinder(radius, length / 2.0, r_CV);
+    const T signed_distance = grad_C.dot(r_CV - r_CN);
     // Map signed_distance ∈ [-min_half_size, 0] to extent e ∈ [0, 1],
     // -min_half_size ⇝ 1, 0 ⇝ 0.
     const T extent = (-signed_distance - margin) / T(min_half_size - margin);

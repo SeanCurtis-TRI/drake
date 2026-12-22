@@ -193,9 +193,9 @@ SignedDistanceToPoint<T> DistanceToPoint<T, Backend>::operator()(
   return SignedDistanceToPoint<T>{geometry_id_, p_GN_G, distance, grad_W};
 }
 
-template <typename T, typename Backend>
-SignedDistanceToPoint<T> DistanceToPoint<T, Backend>::operator()(
-    const typename Backend::Cylinder& cylinder) {
+template <typename T>
+std::pair<Vector3<T>, Vector3<T>> ComputeDistanceToCylinder(
+    double radius, double half_length, const Vector3<T>& p_GQ) {
   using std::sqrt;
   // TODO(SeanCurtis-TRI): This is not a good algorithm for differentiation.
   //  Replace it with one that is.
@@ -206,12 +206,10 @@ SignedDistanceToPoint<T> DistanceToPoint<T, Backend>::operator()(
   // function ComputeDistanceToBox() to get the signed distance, the nearest
   // point N, and the gradient vector expressed in B's frame. Finally, we map
   // the answers back into G's frame.
-  // Express the query point Q in the cylinder geometry G's frame.
-  const Vector3<T> p_GQ = X_WG_.inverse() * p_WQ_;
+
   // The 2D cross section B is the box [-h(0),h(0)]x[-h(1),h(1)], where
   // h(0) and h(1) are the radius and the half length of the cylinder.
-  const Eigen::Vector2d h(Backend::radius(cylinder),
-                          Backend::half_length(cylinder));
+  const Eigen::Vector2d h(radius, half_length);
   // Transform coordinates between (x,y,z) in G's frame and (r,z) in B's
   // frame. The basis vector `Bz` is aligned with `Gz`, and `r` is the
   // distance to the z-axis (i.e., √(x² + y²)), and z transfers unchanged. The
@@ -255,7 +253,7 @@ SignedDistanceToPoint<T> DistanceToPoint<T, Backend>::operator()(
   // Note: Skip near_center_line check for non-numeric T.
   const bool near_center_line =
       scalar_predicate<T>::is_bool &&
-      (r_Q < DistanceToPointRelativeTolerance(Backend::radius(cylinder)));
+      (r_Q < DistanceToPointRelativeTolerance(radius));
   const Vector2<T> v_GBr = near_center_line
                                ? Vector2<T>(1., 0.)
                                : Vector2<T>(p_GQ(0), p_GQ(1)) / r_Q;
@@ -278,8 +276,15 @@ SignedDistanceToPoint<T> DistanceToPoint<T, Backend>::operator()(
       ComputeDistanceToBox(h, p_BQ);
 
   // Transform coordinates from (r,z) in B's frame to (x,y,z) in G's frame.
-  const Vector3<T> p_GN = rz_to_xyz(p_BN);
-  const Vector3<T> grad_G = rz_to_xyz(grad_B);
+  return {rz_to_xyz(p_BN), rz_to_xyz(grad_B)};
+}
+
+template <typename T, typename Backend>
+SignedDistanceToPoint<T> DistanceToPoint<T, Backend>::operator()(
+    const typename Backend::Cylinder& cylinder) {
+  const Vector3<T> p_GQ = X_WG_.inverse() * p_WQ_;
+  const auto [p_GN, grad_G] = ComputeDistanceToCylinder(
+      Backend::radius(cylinder), Backend::half_length(cylinder), p_GQ);
 
   // Use R_WG for vectors. Use X_WG for points.
   const auto& R_WG = X_WG_.rotation();
@@ -590,7 +595,8 @@ DRAKE_DEFINE_FUNCTION_TEMPLATE_INSTANTIATIONS_ON_SCALARS_AND_BACKENDS(
     (&Callback<T, Backend>));
 
 DRAKE_DEFINE_FUNCTION_TEMPLATE_INSTANTIATIONS_ON_DEFAULT_SCALARS(
-    (&ComputeDistanceToBox<2, T>, &ComputeDistanceToBox<3, T>));
+    (&ComputeDistanceToBox<2, T>, &ComputeDistanceToBox<3, T>,
+     &ComputeDistanceToCylinder<T>));
 
 }  // namespace point_distance
 }  // namespace internal

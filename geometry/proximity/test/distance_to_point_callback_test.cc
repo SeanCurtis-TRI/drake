@@ -592,6 +592,24 @@ GTEST_TEST(DistanceToPoint, Sphere) {
                           false /* gradient ill defined */));
 }
 
+// MakeCylinderPressureField uses this calculation directly with AutoDiffXd.
+// Both queries are 0.5 m inside the cylinder with a unique nearest point.
+GTEST_TEST(ComputeDistanceToCylinder, InteriorDerivatives) {
+  auto check = [](const Vector3d& p_CQ, const Vector3d& expected_grad_C) {
+    const Vector3<AutoDiffXd> p_CQ_ad = math::InitializeAutoDiff(p_CQ);
+    const auto [p_CN, grad_C] = ComputeDistanceToCylinder(1.0, 2.0, p_CQ_ad);
+    const AutoDiffXd phi = grad_C.dot(p_CQ_ad - p_CN);
+    EXPECT_NEAR(phi.value(), -0.5, 1e-14);
+    EXPECT_TRUE(CompareMatrices(phi.derivatives(), expected_grad_C, 1e-14));
+    EXPECT_TRUE(
+        CompareMatrices(math::ExtractValue(grad_C), expected_grad_C, 1e-14));
+    EXPECT_TRUE(CompareMatrices(math::ExtractValue(p_CN),
+                                p_CQ + 0.5 * expected_grad_C, 1e-14));
+  };
+  check(Vector3d(0.3, 0.4, 0), Vector3d(0.6, 0.8, 0));   // Barrel.
+  check(Vector3d(0.15, 0.2, -1.5), Vector3d(0, 0, -1));  // Bottom cap.
+}
+
 // TODO(SeanCurtis-TRI): Point-to-cylinder with AutoDiff has been "disabled".
 //  However, this has been done at the callback level and these tests are
 //  structured to exercise DistanceToPoint directly. This is a short-term
