@@ -28,9 +28,13 @@ using systems::sensors::ImageIo;
 using systems::sensors::PixelFormat;
 using systems::sensors::PixelScalar;
 
-// Instantiates an OpenGL texture from image data.
-GLuint MakeGlTexture(void* pixel_data, int width, int height,
-                     GLint internal_format, GLenum type) {
+// Instantiates an OpenGL texture from image data. The `format` must be one of
+// GL_RED, GL_RG, GL_RGB, GL_BGR, GL_RGBA, or GL_BGRA. Single-channel (GL_RED)
+// textures are interpreted as grey images, and two-channel (GL_RG) textures as
+// grey images with alpha; they are swizzled so that shaders sample them as
+// (grey, grey, grey, alpha).
+GLuint MakeGlTexture(void* pixel_data, int width, int height, GLenum format,
+                     GLenum type) {
   GLuint texture_id;
   glGenTextures(1, &texture_id);
   // This will catch the problem that an OpenGl context is not bound; we have no
@@ -43,8 +47,21 @@ GLuint MakeGlTexture(void* pixel_data, int width, int height,
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-  glTexImage2D(GL_TEXTURE_2D, 0, internal_format, width, height, 0,
-               internal_format, type, pixel_data);
+  GLint internal_format = format;
+  if (format == GL_BGR) internal_format = GL_RGB;
+  if (format == GL_BGRA) internal_format = GL_RGBA;
+  if (format == GL_RED) {
+    const GLint swizzle[] = {GL_RED, GL_RED, GL_RED, GL_ONE};
+    glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_RGBA, swizzle);
+  } else if (format == GL_RG) {
+    const GLint swizzle[] = {GL_RED, GL_RED, GL_RED, GL_GREEN};
+    glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_RGBA, swizzle);
+  }
+  // Image rows are tightly packed (regardless of the number of bytes per row).
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+  glTexImage2D(GL_TEXTURE_2D, 0, internal_format, width, height, 0, format,
+               type, pixel_data);
   glGenerateMipmap(GL_TEXTURE_2D);
   glBindTexture(GL_TEXTURE_2D, 0);
 
@@ -121,17 +138,29 @@ std::optional<GLuint> TextureLibrary::GetTextureId(
   const int* dim = image->GetDimensions();
   const int width = dim[0];
   const int height = dim[1];
-  // We should have either rgb or rgba data.
+  // We support grey, grey-alpha, rgb, and rgba data.
   const int num_channels = image->GetNumberOfScalarComponents();
-  const GLint internal_format =
-      num_channels == 4 ? GL_RGBA : (num_channels == 3 ? GL_RGB : 0);
-  if (internal_format == 0) {
-    return std::nullopt;
+  GLenum format = 0;
+  switch (num_channels) {
+    case 1:
+      format = GL_RED;
+      break;
+    case 2:
+      format = GL_RG;
+      break;
+    case 3:
+      format = GL_RGB;
+      break;
+    case 4:
+      format = GL_RGBA;
+      break;
+    default:
+      return std::nullopt;
   }
 
   unsigned char* pixel = static_cast<unsigned char*>(image->GetScalarPointer());
   GLuint texture_id =
-      MakeGlTexture(pixel, width, height, internal_format, GL_UNSIGNED_BYTE);
+      MakeGlTexture(pixel, width, height, format, GL_UNSIGNED_BYTE);
   textures_[file_name] = texture_id;
 
   return texture_id;
@@ -139,9 +168,9 @@ std::optional<GLuint> TextureLibrary::GetTextureId(
 
 namespace {
 
-// Maps Drake's Image pixel format to the OpenGl enumeration for textures.
+// Maps Drake's Image pixel format to the OpenGl pixel data format.
 // Unsupported pixel formats throw.
-GLint GetOpenGlInternalFormat(PixelFormat format) {
+GLenum GetOpenGlFormat(PixelFormat format) {
   switch (format) {
     case PixelFormat::kRgb:
       return GL_RGB;
@@ -152,7 +181,7 @@ GLint GetOpenGlInternalFormat(PixelFormat format) {
     case PixelFormat::kBgra:
       return GL_BGRA;
     case PixelFormat::kGrey:
-      [[fallthrough]];
+      return GL_RED;
     case PixelFormat::kDepth:
       [[fallthrough]];
     case PixelFormat::kLabel:
@@ -210,7 +239,7 @@ void TextureLibrary::AddInMemoryImage(const std::string& name,
 
   std::visit(
       [this, &key]<typename SomeImage>(SomeImage& image) {
-        const GLint format = GetOpenGlInternalFormat(SomeImage::kPixelFormat);
+        const GLenum format = GetOpenGlFormat(SomeImage::kPixelFormat);
         const GLenum type =
             GetOpenGlTextureType(SomeImage::Traits::kPixelScalar);
         const GLuint texture_id = MakeGlTexture(image.at(0, 0), image.width(),

@@ -149,6 +149,7 @@ void DoScalarIndependentDefinitions(py::module_ m) {
   // NOLINTNEXTLINE(build/namespaces): Emulate placement in namespace.
   using namespace drake::geometry::render;
   constexpr auto& doc = pydrake_doc_geometry_render.drake.geometry.render;
+  constexpr auto& doc_env = pydrake_doc_geometry_render.drake.geometry;
   constexpr auto& doc_gl = pydrake_doc_geometry_render_gl.drake.geometry;
   constexpr auto& doc_gltf_client =
       pydrake_doc_geometry_render_gltf_client.drake.geometry;
@@ -373,7 +374,7 @@ void DoScalarIndependentDefinitions(py::module_ m) {
 
   {
     using Class = geometry::NullTexture;
-    constexpr auto& cls_doc = doc_vtk.NullTexture;
+    constexpr auto& cls_doc = doc_env.NullTexture;
     class_<Class> cls(m, "NullTexture", cls_doc.doc);
     cls  // BR
         .def(ParamInit<Class>());
@@ -384,7 +385,7 @@ void DoScalarIndependentDefinitions(py::module_ m) {
 
   {
     using Class = geometry::EquirectangularMap;
-    constexpr auto& cls_doc = doc_vtk.EquirectangularMap;
+    constexpr auto& cls_doc = doc_env.EquirectangularMap;
     class_<Class> cls(m, "EquirectangularMap", cls_doc.doc);
     cls  // BR
         .def(ParamInit<Class>());
@@ -395,7 +396,7 @@ void DoScalarIndependentDefinitions(py::module_ m) {
 
   {
     using Class = geometry::EnvironmentMap;
-    constexpr auto& cls_doc = doc_vtk.EnvironmentMap;
+    constexpr auto& cls_doc = doc_env.EnvironmentMap;
     class_<Class> cls(m, "EnvironmentMap", cls_doc.doc);
     cls  // BR
         .def(ParamInit<Class>());

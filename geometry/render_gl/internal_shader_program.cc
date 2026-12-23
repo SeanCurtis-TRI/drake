@@ -20,8 +20,6 @@ namespace internal {
 using Eigen::Vector3d;
 using math::RigidTransformd;
 
-namespace {
-
 GLuint CompileShader(GLuint shader_type, const std::string& shader_code) {
   GLuint shader_gl_id = glCreateShader(shader_type);
   char const* source_ptr = shader_code.c_str();
@@ -80,8 +78,6 @@ GLuint LinkProgram(GLuint vertex_id, GLuint fragment_id) {
   return program_id;
 }
 
-}  // namespace
-
 void ShaderProgram::LoadFromSources(const std::string& vertex_shader_source,
                                     const std::string& fragment_shader_source) {
   vertex_id_ = CompileShader(GL_VERTEX_SHADER, vertex_shader_source);
@@ -128,6 +124,11 @@ void ShaderProgram::SetModelViewMatrix(const Eigen::Matrix4f& X_CW,
   const Eigen::Matrix4f T_DM = T_DCphysical_ * T_CphysicalM;
   glUniformMatrix4fv(model_to_device_matrix_loc_, 1, GL_FALSE, T_DM.data());
   DoSetModelViewMatrix(X_CW, T_WM, N_WM);
+}
+
+GLint ShaderProgram::GetOptionalUniformLocation(
+    const std::string& uniform_name) const {
+  return glGetUniformLocation(gl_id_, uniform_name.c_str());
 }
 
 GLint ShaderProgram::GetUniformLocation(const std::string& uniform_name) const {

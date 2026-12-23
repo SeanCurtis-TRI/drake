@@ -1,14 +1,18 @@
 #include "drake/geometry/render_gl/internal_render_engine_gl.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
 #include <optional>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <tiny_gltf.h>
 
 #include "drake/common/diagnostic_policy.h"
@@ -22,6 +26,7 @@
 #include "drake/common/yaml/yaml_io.h"
 #include "drake/geometry/proximity/polygon_to_triangle_mesh.h"
 #include "drake/geometry/render/colorize_image.h"
+#include "drake/geometry/render_gl/internal_pbr.h"
 
 namespace drake {
 namespace geometry {
@@ -34,6 +39,7 @@ using Eigen::Matrix4f;
 using Eigen::Vector2d;
 using Eigen::Vector3d;
 using Eigen::Vector3f;
+using Eigen::Vector4d;
 using geometry::internal::DefineMaterial;
 using geometry::internal::LoadRenderMeshesFromObj;
 using geometry::internal::MakeDiffuseMaterial;
@@ -70,14 +76,121 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// A shader program that handles lighting computations. All shaders for color
-// images should derive from *this* class. Depth and label do not need lighting.
-class LightingShader : public ShaderProgram {
+// Bit flags identifying the optional textures a PbrShader samples. The order
+// of the bits matches the order of PbrTextures::ids.
+enum PbrTextureBit : int {
+  kBaseColorMapBit = 1 << 0,
+  kMetallicRoughnessMapBit = 1 << 1,
+  kNormalMapBit = 1 << 2,
+  kOcclusionMapBit = 1 << 3,
+  kEmissiveMapBit = 1 << 4,
+};
+constexpr int kPbrTextureCount = 5;
+
+// The texture units used by the color shaders. The material textures use
+// units 0, 2, 3, 4, and 5 (in PbrTextureBit order). Unit 1 is the shadow map.
+constexpr std::array<int, kPbrTextureCount> kMapTextureUnits = {0, 2, 3, 4, 5};
+constexpr int kShadowMapTextureUnit = 1;
+constexpr int kRadianceCubeTextureUnit = 6;
+constexpr int kSpecularCubeTextureUnit = 7;
+constexpr int kDfgTableTextureUnit = 8;
+
+// Reports the name the texture library uses for the texture source, if any.
+std::optional<string> GetTextureName(const TextureSource& source) {
+  return std::visit<std::optional<string>>(
+      overloaded{[](const auto&) -> std::optional<string> {
+                   // No map, or an in-memory file the library can't access.
+                   return std::nullopt;
+                 },
+                 [](const fs::path& path) -> std::optional<string> {
+                   return path.string();
+                 },
+                 [](const TextureKey& key) -> std::optional<string> {
+                   return key.value;
+                 }},
+      source);
+}
+
+// The OpenGl textures available for a material's maps.
+struct PbrTextures {
+  // The OpenGl texture ids (zero for a missing texture), in PbrTextureBit
+  // order.
+  std::array<GLuint, kPbrTextureCount> ids{};
+  // The PbrTextureBit flags of the textures which need their v-coordinate
+  // flipped.
+  int flip_mask{};
+  // The PbrTextureBit flags of the textures which are available.
+  int features{};
+};
+
+// Resolves the material's maps into OpenGl textures (loading them into the
+// library as necessary). A map whose texture can't be provided by the library
+// is simply omitted.
+PbrTextures ResolvePbrTextures(const GlMaterial& material,
+                               TextureLibrary* library) {
+  DRAKE_DEMAND(library != nullptr);
+  const std::array<GlTexture, kPbrTextureCount> maps = {
+      GlTexture{material.diffuse_map, material.flip_y},
+      material.metallic_roughness_map, material.normal_map,
+      material.occlusion_map, material.emissive_map};
+  PbrTextures result;
+  for (int i = 0; i < kPbrTextureCount; ++i) {
+    const std::optional<string> name = GetTextureName(maps[i].source);
+    if (!name.has_value() || name->empty()) continue;
+    const std::optional<GLuint> texture_id = library->GetTextureId(*name);
+    if (!texture_id.has_value()) continue;
+    result.ids[i] = *texture_id;
+    result.features |= (1 << i);
+    if (maps[i].flip_y) result.flip_mask |= (1 << i);
+  }
+  return result;
+}
+
+// The engine-wide image-based lighting configuration used by the color
+// shaders.
+struct PbrEnvironment {
+  IrradianceSh irradiance;
+  float intensity{1.0f};
+  int specular_levels{1};
+};
+
+/* The color shader: it shades geometry with the metallic-roughness physically
+ based material model (as defined by glTF 2.0) illuminated by the engine's
+ lights (with optional shadows) and, optionally, an environment map
+ (image-based lighting).
+
+ A single instance of this shader program samples a fixed set of material
+ textures (its "features"); it only accepts materials whose available textures
+ exactly match its features. RenderEngineGl creates one instance for each set
+ of features it encounters.
+
+ The output is linear radiance (with alpha) intended for a high dynamic range
+ render target; see RenderEngineGl::DoRenderColorImage(). */
+class PbrShader final : public ShaderProgram {
  public:
-  DRAKE_DEFAULT_COPY_AND_MOVE_AND_ASSIGN(LightingShader);
-  LightingShader(const std::vector<LightParameter>& lights, bool cast_shadows)
-      : light_count_(ssize(lights)) {
-    DRAKE_DEMAND(!lights.empty());
+  DRAKE_DEFAULT_COPY_AND_MOVE_AND_ASSIGN(PbrShader);
+
+  /* Constructs the shader.
+
+   When the RenderEngineGl is cloned, instances of this shader program are
+   likewise cloned, each with a shared ptr to the *same* texture library. This
+   is alright, because the owning RenderEngineGl instances share that library
+   as well -- so the shader program instances are consistent with the render
+   engine instances.
+
+   @param library       The texture library used to access OpenGl textures.
+   @param lights        The engine's lights (possibly empty).
+   @param cast_shadows  Whether lights that can cast shadows do so.
+   @param features      The PbrTextureBit flags of the textures sampled.
+   @param environment   The image-based lighting configuration, if any. */
+  PbrShader(shared_ptr<TextureLibrary> library,
+            const std::vector<LightParameter>& lights, bool cast_shadows,
+            int features, std::optional<PbrEnvironment> environment)
+      : library_(std::move(library)),
+        light_count_(ssize(lights)),
+        features_(features),
+        environment_(std::move(environment)) {
+    DRAKE_DEMAND(library_ != nullptr);
     if (cast_shadows) {
       for (int i = 0; i < light_count_; ++i) {
         const render::LightType type =
@@ -91,23 +204,60 @@ class LightingShader : public ShaderProgram {
         }
       }
     }
+    std::string defines =
+        fmt::format("#version 330\n#define LIGHT_COUNT {}\n", light_count_);
+    if (!shadow_light_indices_.empty()) {
+      defines += fmt::format("#define SHADOW_MAP_COUNT {}\n",
+                             shadow_light_indices_.size());
+    }
+    if (features_ != 0) defines += "#define HAS_UVS\n";
+    if (features_ & kBaseColorMapBit) defines += "#define BASE_COLOR_MAP\n";
+    if (features_ & kMetallicRoughnessMapBit) {
+      defines += "#define METALLIC_ROUGHNESS_MAP\n";
+    }
+    if (features_ & kNormalMapBit) defines += "#define NORMAL_MAP\n";
+    if (features_ & kOcclusionMapBit) defines += "#define OCCLUSION_MAP\n";
+    if (features_ & kEmissiveMapBit) defines += "#define EMISSIVE_MAP\n";
+    if (environment_.has_value()) {
+      defines +=
+          fmt::format("#define ENVIRONMENT_MAP\n#define SPECULAR_LEVELS {}\n",
+                      environment_->specular_levels);
+    }
+    LoadFromSources(defines + kVertexShader, defines + kFragmentShader);
+    SetConstantUniforms(lights);
   }
 
-  /* Sets all light uniforms in an already-compiled-and-linked shader program.
-   It should be called in two cases:
-
-    1. A final, derived class should invoke it in its constructor body after
-       calling LoadFromSources().
-    2. A cloned shader program should invoke it.
+  /* Sets all uniforms whose values are constant for the lifetime of the
+   program (lights, environment, sampler units) in an already-compiled-and-
+   linked shader program. It is called by the constructor and must be called
+   again after a cloned program is relinked.
 
    @pre An OpenGL context is active.
    @pre `lights` is the same size as the light configuration provided to the
-        LightingShader constructor. */
-  void SetAllLights(const std::vector<LightParameter>& lights) const {
+        constructor. */
+  void SetConstantUniforms(const std::vector<LightParameter>& lights) const {
     DRAKE_DEMAND(ssize(lights) == light_count_);
     Use();
     for (int i = 0; i < ssize(lights); ++i) {
       SetLightParameters(i, lights[i]);
+    }
+    for (int i = 0; i < kPbrTextureCount; ++i) {
+      glUniform1i(map_locs_[i], kMapTextureUnits[i]);
+    }
+    if (!shadow_light_indices_.empty()) {
+      glUniform1i(shadow_map_loc_, kShadowMapTextureUnit);
+    }
+    if (environment_.has_value()) {
+      glUniform1i(GetOptionalUniformLocation("radiance_cube"),
+                  kRadianceCubeTextureUnit);
+      glUniform1i(GetOptionalUniformLocation("specular_cube"),
+                  kSpecularCubeTextureUnit);
+      glUniform1i(GetOptionalUniformLocation("dfg_table"),
+                  kDfgTableTextureUnit);
+      glUniform1f(GetOptionalUniformLocation("environment_intensity"),
+                  environment_->intensity);
+      glUniform3fv(GetOptionalUniformLocation("irradiance_sh[0]"), 9,
+                   environment_->irradiance[0].data());
     }
     Unuse();
   }
@@ -123,44 +273,192 @@ class LightingShader : public ShaderProgram {
                      const std::vector<Matrix4f>& T_DlightWs) const {
     if (shadow_light_indices_.empty()) return;
     DRAKE_DEMAND(T_DlightWs.size() == shadow_light_indices_.size());
-    glActiveTexture(GL_TEXTURE1);
+    glActiveTexture(GL_TEXTURE0 + kShadowMapTextureUnit);
     glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
-    glUniform1i(shadow_map_loc_, 1);
     glUniformMatrix4fv(shadow_matrices_loc_, ssize(T_DlightWs), GL_FALSE,
                        T_DlightWs[0].data());
   }
 
- protected:
-  // Derived classes have the chance to configure additional uniforms.
-  virtual void DoConfigureMoreUniforms() {}
+  // The PbrTextureBit flags of the textures this shader samples.
+  int features() const { return features_; }
 
-  std::string VertexShaderSource() const {
-    const std::string define =
-        shadow_light_indices_.empty()
-            ? ""
-            : fmt::format("#define SHADOW_MAP_COUNT {}\n",
-                          shadow_light_indices_.size());
-    return fmt::format("#version 330\n{}{}", define, kVertexShader);
-  }
-
-  std::string FragmentShaderSource() const {
-    std::string defines = fmt::format("#define LIGHT_COUNT {}\n", light_count_);
-    if (!shadow_light_indices_.empty()) {
-      defines += fmt::format("#define SHADOW_MAP_COUNT {}\n",
-                             shadow_light_indices_.size());
+  void SetInstanceParameters(const ShaderProgramData& data) const final {
+    const auto& my_data = data.value().get_value<InstanceData>();
+    for (int i = 0; i < kPbrTextureCount; ++i) {
+      if (features_ & (1 << i)) {
+        glActiveTexture(GL_TEXTURE0 + kMapTextureUnits[i]);
+        glBindTexture(GL_TEXTURE_2D, my_data.textures.ids[i]);
+      }
     }
-    return fmt::format("#version 330\n{}{}", defines, kFragmentShader);
+    glUniform4fv(base_color_loc_, 1, my_data.base_color.data());
+    glUniform1f(metallic_loc_, my_data.metallic);
+    glUniform1f(roughness_loc_, my_data.roughness);
+    glUniform3fv(emissive_loc_, 1, my_data.emissive.data());
+    glUniform1f(normal_scale_loc_, my_data.normal_scale);
+    glUniform1f(occlusion_strength_loc_, my_data.occlusion_strength);
+    glUniform2fv(uv_scale_loc_, 1, my_data.uv_scale.data());
+    glUniform1i(flip_mask_loc_, my_data.textures.flip_mask);
   }
 
-  // This provides GLSL code necessary for performing lighting calculations:
-  //   - Transforms the vertex into camera's device *and* world coordinates.
-  //   - Transforms the normal into world coordinates to be interpolated
-  //     across the triangle (for lighting calculations).
-  //   - Transforms the vertex into shadow map device coordinates.
-  // Derived classes are responsible for introducing their own inputs, uniforms
-  // (etc.) and defining the main() function. That main function should do
-  // whatever work is unique to the shader and invoke PrepareLighting() so that
-  // the transformed vertex is evaluated.
+ private:
+  struct InstanceData {
+    PbrTextures textures;
+    // Linear rgb and alpha.
+    Vector4<float> base_color;
+    float metallic{};
+    float roughness{};
+    Vector3<float> emissive;
+    float normal_scale{};
+    float occlusion_strength{};
+    Vector2<float> uv_scale;
+  };
+
+  GLint GetLightFieldLocation(int index, std::string field_name) const {
+    DRAKE_ASSERT(index >= 0 && index < light_count_);
+    return GetOptionalUniformLocation(
+        fmt::format("lights[{}].{}", index, field_name));
+  }
+
+  void DoConfigureUniforms() final {
+    T_WM_normals_loc_ = GetUniformLocation("T_WM_normals");
+    T_WM_loc_ = GetUniformLocation("T_WM");
+    X_WC_loc_ = GetOptionalUniformLocation("X_WC");
+    if (!shadow_light_indices_.empty()) {
+      shadow_map_loc_ = GetOptionalUniformLocation("shadow_map");
+      shadow_matrices_loc_ = GetOptionalUniformLocation("shadow_T_DlightW[0]");
+    }
+    base_color_loc_ = GetOptionalUniformLocation("base_color");
+    metallic_loc_ = GetOptionalUniformLocation("metallic");
+    roughness_loc_ = GetOptionalUniformLocation("roughness");
+    emissive_loc_ = GetOptionalUniformLocation("emissive");
+    normal_scale_loc_ = GetOptionalUniformLocation("normal_scale");
+    occlusion_strength_loc_ = GetOptionalUniformLocation("occlusion_strength");
+    uv_scale_loc_ = GetOptionalUniformLocation("uv_scale");
+    flip_mask_loc_ = GetOptionalUniformLocation("flip_mask");
+    constexpr std::array<const char*, kPbrTextureCount> kMapNames = {
+        "base_color_map", "metallic_roughness_map", "normal_map",
+        "occlusion_map", "emissive_map"};
+    for (int i = 0; i < kPbrTextureCount; ++i) {
+      map_locs_[i] = GetOptionalUniformLocation(kMapNames[i]);
+    }
+  }
+
+  void DoSetModelViewMatrix(const Matrix4f& X_CW, const Matrix4f& T_WM,
+                            const Matrix3f& N_WM) const final {
+    glUniformMatrix3fv(T_WM_normals_loc_, 1, GL_FALSE, N_WM.data());
+    glUniformMatrix4fv(T_WM_loc_, 1, GL_FALSE, T_WM.data());
+
+    Matrix4f X_WC = Eigen::Matrix4f::Identity();
+    X_WC.block<3, 3>(0, 0) = X_CW.block<3, 3>(0, 0).transpose();
+    X_WC.block<3, 1>(0, 3) = X_WC.block<3, 3>(0, 0) * (-X_CW.block<3, 1>(0, 3));
+    glUniformMatrix4fv(X_WC_loc_, 1, GL_FALSE, X_WC.data());
+  }
+
+  std::unique_ptr<ShaderProgram> DoClone() const final {
+    return make_unique<PbrShader>(*this);
+  }
+
+  std::optional<ShaderProgramData> DoCreateProgramData(
+      const PerceptionProperties& properties,
+      const GlMaterial& material) const final {
+    const PbrTextures textures = ResolvePbrTextures(material, library_.get());
+    if (textures.features != features_) return std::nullopt;
+
+    // In constructing the material with a texture map, the UVs have already
+    // been validated.
+
+    InstanceData data{.textures = textures};
+    const Vector4d& rgba = material.diffuse.rgba();
+    data.base_color =
+        Vector4<float>(SrgbToLinear(rgba[0]), SrgbToLinear(rgba[1]),
+                       SrgbToLinear(rgba[2]), rgba[3]);
+    data.metallic = static_cast<float>(std::clamp(material.metallic, 0.0, 1.0));
+    data.roughness =
+        static_cast<float>(std::clamp(material.roughness, 0.0, 1.0));
+    data.emissive = material.emissive.cast<float>();
+    data.normal_scale = static_cast<float>(material.normal_scale);
+    data.occlusion_strength =
+        static_cast<float>(std::clamp(material.occlusion_strength, 0.0, 1.0));
+    // The diffuse_scale isn't part of the material; it remains a property. It
+    // applies to all of the material's textures.
+    data.uv_scale =
+        properties
+            .GetPropertyOrDefault("phong", "diffuse_scale", Vector2d(1, 1))
+            .cast<float>();
+    return ShaderProgramData{shader_id(), AbstractValue::Make(data)};
+  }
+
+  void SetLightParameters(int index, const LightParameter& light) const {
+    glUniform1i(GetLightFieldLocation(index, "type"),
+                static_cast<int>(render::light_type_from_string(light.type)));
+    if (!shadow_light_indices_.empty()) {
+      const auto iter = std::find(shadow_light_indices_.begin(),
+                                  shadow_light_indices_.end(), index);
+      const int shadow_map_layer =
+          iter == shadow_light_indices_.end()
+              ? -1
+              : static_cast<int>(iter - shadow_light_indices_.begin());
+      glUniform1i(GetLightFieldLocation(index, "shadow_map_layer"),
+                  shadow_map_layer);
+    }
+    // Like all colors, the light color is sRGB-encoded; we light in linear
+    // space.
+    const Vector3d& rgb = light.color.rgba().head<3>();
+    const Vector3f color(SrgbToLinear(rgb[0]), SrgbToLinear(rgb[1]),
+                         SrgbToLinear(rgb[2]));
+    glUniform3fv(GetLightFieldLocation(index, "color"), 1, color.data());
+    Eigen::Vector4f position;
+    position.head<3>() = light.position.cast<float>();
+    const render::LightFrame frame =
+        render::light_frame_from_string(light.frame);
+    position(3) = frame == render::LightFrame::kWorld ? 0.0f : 1.0f;
+    glUniform4fv(GetLightFieldLocation(index, "position"), 1, position.data());
+    Vector3f atten_coeff = light.attenuation_values.cast<float>();
+    glUniform3fv(GetLightFieldLocation(index, "atten_coeff"), 1,
+                 atten_coeff.data());
+    glUniform1f(GetLightFieldLocation(index, "intensity"),
+                static_cast<float>(light.intensity));
+
+    if (light.type == "spot") {
+      // Note: Using the cosine here to speed up the shader so it doesn't have
+      // to use cos or acos internally.
+      glUniform1f(GetLightFieldLocation(index, "cos_half_angle"),
+                  static_cast<float>(cos(light.cone_angle * (M_PI / 180.0))));
+    }
+
+    if (light.type != "point") {
+      Vector3f direction = light.direction.cast<float>();
+      glUniform3fv(GetLightFieldLocation(index, "dir"), 1, direction.data());
+    }
+  }
+
+  std::shared_ptr<TextureLibrary> library_{};
+  int light_count_{};
+  int features_{};
+  std::optional<PbrEnvironment> environment_;
+  std::vector<int> shadow_light_indices_;
+
+  // Uniform locations.
+  GLint T_WM_normals_loc_{};
+  GLint T_WM_loc_{};
+  // The transform between world and camera frame (used for transforming light
+  // positions defined in the camera frame and for the camera position).
+  GLint X_WC_loc_{};
+  GLint shadow_map_loc_{};
+  GLint shadow_matrices_loc_{};
+  GLint base_color_loc_{};
+  GLint metallic_loc_{};
+  GLint roughness_loc_{};
+  GLint emissive_loc_{};
+  GLint normal_scale_loc_{};
+  GLint occlusion_strength_loc_{};
+  GLint uv_scale_loc_{};
+  GLint flip_mask_loc_{};
+  std::array<GLint, kPbrTextureCount> map_locs_{};
+
+  // Transforms the vertex into the camera's device *and* world coordinates,
+  // transforms the normal into world coordinates, transforms the vertex into
+  // shadow map device coordinates, and passes texture coordinates through.
   static constexpr char kVertexShader[] = R"""(
 layout(location = 0) in vec3 p_MV;
 layout(location = 1) in vec3 n_M;
@@ -169,20 +467,19 @@ uniform mat4 T_DM;  // Transform from model to device coordinates. This is the
                     // matrix.
 uniform mat4 T_WM;  // The pose of the geometry (model) in the world.
 uniform mat3 T_WM_normals;  // Rotation * inverse_scale to transform normals.
-// TODO(SeanCurtis-TRI): Rather than propagating normal and position vertex in
-// the *world* frame, compute them in camera frame. It saves one transform per
-// vertex (for which there are a lot) and replaces it with CPU-side
-// transformations of the lights into the camera frame. It also reduces the
-// number of uniforms; T_WM is no longer necessary.
 out vec3 n_W;
 out vec3 p_WV; // Vertex position in world space.
+#ifdef HAS_UVS
+layout(location = 2) in vec2 tex_coord_in;
+out vec2 tex_coord;
+#endif
 #ifdef SHADOW_MAP_COUNT
 // Dlight is the device frame of the corresponding shadow-casting light.
 uniform mat4 shadow_T_DlightW[SHADOW_MAP_COUNT];
 out vec4 light_clip_position[SHADOW_MAP_COUNT];
 #endif
 
-void PrepareLighting() {
+void main() {
   // gl_Position is p_DV; the vertex position in device coordinates.
   gl_Position = T_DM * vec4(p_MV, 1);
 
@@ -193,38 +490,161 @@ void PrepareLighting() {
     light_clip_position[i] = shadow_T_DlightW[i] * vec4(p_WV, 1.0);
   }
 #endif  // SHADOW_MAP_COUNT
+#ifdef HAS_UVS
+  // TODO(SeanCurtis-TRI): Support transforms for texture coordinates.
+  tex_coord = tex_coord_in;
+#endif
 }
 )""";
 
-  // This provides GLSL code necessary for performing lighting calculations.
-  // There is no main() method. Derived classes are responsible for introducing
-  // their own inputs, uniforms (etc.) and defining the main() function. The
-  // main function should compute the diffuse value at the fragment and call
-  // GetIlluminatedColor() to get the illuminated result.
+  // Evaluates the metallic-roughness BRDF for each light (and the environment
+  // map, if any). The BRDF follows the glTF 2.0 specification's reference
+  // model (Lambertian diffuse; GGX distribution, height-correlated Smith
+  // visibility, and Schlick Fresnel for specular reflection), as popularized by
+  // Filament: https://google.github.io/filament/Filament.html.
+  //
+  // Light intensities are unitless. A light's radiometric contribution is
+  // scaled by π so that a white light with unit intensity, shining along a
+  // surface's normal, reproduces the surface's diffuse albedo.
   static constexpr char kFragmentShader[] = R"""(
-uniform mat4 X_WC;  // Transform light position from camera to world.
+const float PI = 3.14159265358979;
+// Filament's lower bound on perceptual roughness avoids singular highlights.
+const float MIN_ROUGHNESS = 0.045;
+
+uniform mat4 X_WC;  // The pose of the camera in the world.
 in vec3 n_W;
 in vec3 p_WV;
+out vec4 color;
 
+uniform vec4 base_color;  // Linear rgb, alpha.
+uniform float metallic;
+uniform float roughness;
+uniform vec3 emissive;
+
+vec3 SrgbToLinear(vec3 c) {
+  return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)),
+             step(vec3(0.04045), c));
+}
+
+#ifdef HAS_UVS
+in vec2 tex_coord;
+uniform vec2 uv_scale;
+uniform int flip_mask;
+
+// The (unwrapped) texture coordinates for the texture with the given
+// PbrTextureBit; suitable for computing derivatives.
+vec2 GetUv(int bit) {
+  vec2 uv = tex_coord * uv_scale;
+  if ((flip_mask & bit) != 0) uv.y = -uv.y;
+  return uv;
+}
+
+// Samples the texture with the given PbrTextureBit.
+// Note: We're clipping the texture coordinates *here* using fract() rather
+//  than setting the texture to GL_REPEAT. Setting it GL_REPEAT can lead to
+//  unsightly visual artifacts when a texture is supposed to exactly align
+//  with a triangle edge, but there are floating point errors in interpolation
+//  which cause the texture to be sampled on the other side.
+vec4 SampleMap(sampler2D map, int bit) {
+  vec2 uv = fract(tex_coord * uv_scale);
+  if ((flip_mask & bit) != 0) uv.y = 1.0 - uv.y;
+  return texture(map, uv);
+}
+#endif
+
+#ifdef BASE_COLOR_MAP
+uniform sampler2D base_color_map;
+#endif
+#ifdef METALLIC_ROUGHNESS_MAP
+uniform sampler2D metallic_roughness_map;
+#endif
+#ifdef NORMAL_MAP
+uniform sampler2D normal_map;
+uniform float normal_scale;
+
+// Perturbs the normal N by the tangent-space normal tn, using the tangent frame
+// derived from screen-space derivatives of position and texture coordinates
+// (Schüler 2013, "Followup: Normal Mapping Without Precomputed Tangents").
+vec3 PerturbNormal(vec3 N, vec3 tn) {
+  vec2 uv = GetUv(4);
+  vec3 dp1 = dFdx(p_WV);
+  vec3 dp2 = dFdy(p_WV);
+  vec2 duv1 = dFdx(uv);
+  vec2 duv2 = dFdy(uv);
+  vec3 dp2perp = cross(dp2, N);
+  vec3 dp1perp = cross(N, dp1);
+  vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+  vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+  float max_length_squared = max(dot(T, T), dot(B, B));
+  if (max_length_squared <= 0.0) return N;
+  float inv_max = inversesqrt(max_length_squared);
+  return normalize(mat3(T * inv_max, B * inv_max, N) * tn);
+}
+#endif
+#ifdef OCCLUSION_MAP
+uniform sampler2D occlusion_map;
+uniform float occlusion_strength;
+#endif
+#ifdef EMISSIVE_MAP
+uniform sampler2D emissive_map;
+#endif
+
+float DistributionGgx(float NoH, float alpha) {
+  float a2 = alpha * alpha;
+  float f = NoH * NoH * (a2 - 1.0) + 1.0;
+  return a2 / (PI * f * f);
+}
+
+float VisibilitySmithGgxCorrelated(float NoV, float NoL, float alpha) {
+  float a2 = alpha * alpha;
+  float ggx_l = NoV * sqrt(NoL * NoL * (1.0 - a2) + a2);
+  float ggx_v = NoL * sqrt(NoV * NoV * (1.0 - a2) + a2);
+  return 0.5 / (ggx_v + ggx_l);
+}
+
+vec3 FresnelSchlick(vec3 F0, float VoH) {
+  // Rounding can push VoH slightly past 1 (e.g., when L == V); pow() of a
+  // negative base is undefined (NaN in practice), so we clamp.
+  float x = clamp(1.0 - VoH, 0.0, 1.0);
+  float x2 = x * x;
+  float f = x2 * x2 * x;
+  return F0 + (vec3(1.0) - F0) * f;
+}
+
+// The radiance reflected toward the viewer due to the radiance incident from
+// direction L.
+vec3 ShadeLight(vec3 incident, vec3 L, vec3 N, vec3 V, float NoV,
+                vec3 diffuse_color, vec3 F0, float alpha) {
+  float NoL = min(dot(N, L), 1.0);
+  if (NoL <= 0.0) return vec3(0.0);
+  vec3 brdf = diffuse_color * (1.0 / PI);
+  vec3 h = L + V;
+  if (dot(h, h) > 1e-12) {
+    vec3 H = normalize(h);
+    float NoH = clamp(dot(N, H), 0.0, 1.0);
+    float VoH = clamp(dot(V, H), 0.0, 1.0);
+    brdf += DistributionGgx(NoH, alpha) *
+            VisibilitySmithGgxCorrelated(NoV, NoL, alpha) *
+            FresnelSchlick(F0, VoH);
+  }
+  return brdf * incident * (NoL * PI);
+}
+
+#if LIGHT_COUNT > 0
 // TODO(SeanCurtis-TRI): We should packing these uniforms more tightly. vec3s
 //   are stored as vec4 anyways, so we might as well reduce the uniform calls
 //   and squeeze the size.
-//
-//   Type is the fourth field of light color.
-//   intensity is the fourth field of atten_coeff.
-//   cos_half_angle is the fourth field of direction.
 struct Light {
     // 1 for Point Light
     // 2 for Spot Light
     // 3 for Directional Light
     int type;
-    vec3 color;
+    vec3 color;  // Linear.
     // Only used for Point and Spot lights. position.xyz expresses the position
     // of the light in *some* frame. The fourth value determines the frame:
     // 0 := p_WL, 1 := p_CL.
     vec4 position;
-    // Attenuation Coefficients (Constant, Linear, Quadratic),
-    // Only used for Point and Spot lights
+    // Attenuation Coefficients (Constant, Linear, Quadratic).
     vec3 atten_coeff;
     float intensity;
     // Ony used for Spot Lights
@@ -298,29 +718,10 @@ vec3 GetLightDirectionInWorld(Light light) {
   return v_W;
 }
 
-float GetPointExposure(Light light, vec3 dir_FL_W, vec3 nhat_W) {
-  return max(dot(nhat_W, dir_FL_W), 0.0);
-}
-
-float GetSpotExposure(Light light, vec3 dir_FL_W, vec3 nhat_W) {
-  // TODO: Add a penumbra to the light.
-  vec3 dir_L_W = GetLightDirectionInWorld(light);
-  // If the angle θ between the light vector and the direction from fragment
-  // to light is greater than the light's half cone angle θₗ it is not
-  // illuminated. Alternatively, no light if cos(θ) < cos(θₗ).
-  float cos_theta = max(dot(dir_FL_W, -dir_L_W), 0.0);
-  if (cos_theta < light.cos_half_angle) {
-      return 0.0;
-  }
-  return GetPointExposure(light, dir_FL_W, nhat_W);
-}
-
-float GetDirectionalExposure(Light light, vec3 nhat_W) {
-  vec3 dir_L_W = GetLightDirectionInWorld(light);
-  return max(dot(nhat_W, normalize(-dir_L_W)), 0.0);
-}
-
-vec3 GetLightIllumination(Light light, vec3 nhat_W) {
+// Reports the radiance arriving at the fragment from the light (prior to the
+// cosine factor) and the unit direction L_W from the fragment toward the
+// light.
+vec3 GetIncidentRadiance(Light light, vec3 nhat_W, out vec3 L_W) {
   // Position vector from fragment to light.
   vec3 p_WL = GetLightPositionInWorld(light);
   // p_WV is interpolated to be p_WF (position of the fragment).
@@ -331,332 +732,147 @@ vec3 GetLightIllumination(Light light, vec3 nhat_W) {
     dir_FL_W = p_FL_W / dist_FL;
   }
 
-  // "Exposure" is the fraction of the light's full luminance that shines on
-  // the given fragment. A *good* value would lie in [0, 1]. As long as
-  // light.type is one of {1, 2, 3}, we'll compute a valid exposure value. On
-  // the off chance that an unexpected light.type is provided, we'll return
-  // an absurdly large exposure value to make it obvious that something is wrong
-  // (extreme over exposure); a zero value would merely cause the erroneous
-  // light to have no effect.
-  float exposure = 10;
   if (light.type == 1) {
-    exposure = GetPointExposure(light, dir_FL_W, nhat_W);
+    L_W = dir_FL_W;
   } else if (light.type == 2) {
-    exposure = GetSpotExposure(light, dir_FL_W, nhat_W);
-  } else {  // light.type == 3
-    exposure = GetDirectionalExposure(light, nhat_W);
+    // TODO: Add a penumbra to the light.
+    L_W = dir_FL_W;
+    vec3 dir_L_W = GetLightDirectionInWorld(light);
+    // If the angle θ between the light vector and the direction from fragment
+    // to light is greater than the light's half cone angle θₗ it is not
+    // illuminated. Alternatively, no light if cos(θ) < cos(θₗ).
+    float cos_theta = max(dot(dir_FL_W, -dir_L_W), 0.0);
+    if (cos_theta < light.cos_half_angle) {
+      return vec3(0.0);
+    }
+  } else if (light.type == 3) {
+    L_W = normalize(-GetLightDirectionInWorld(light));
+  } else {
+    // On the off chance that an unexpected light.type is provided, we'll
+    // return an absurdly large value to make it obvious that something is
+    // wrong (extreme over exposure); a zero value would merely cause the
+    // erroneous light to have no effect.
+    L_W = nhat_W;
+    return vec3(10.0);
   }
-  if (exposure <= 0.0) return vec3(0.0, 0.0, 0.0);
 
   // Attenuation.
   float inv_attenuation = light.atten_coeff[0] +
                           (light.atten_coeff[1] +
                            light.atten_coeff[2] * dist_FL) * dist_FL;
 
-  return GetShadowVisibility(light.shadow_map_layer) * light.color * exposure *
+  return GetShadowVisibility(light.shadow_map_layer) * light.color *
          light.intensity / inv_attenuation;
 }
+#endif  // LIGHT_COUNT > 0
 
-vec4 GetIlluminatedColor(vec4 diffuse) {
-  // NOTE: Depending on triangle size and variance of normal direction over
-  // that triangle, n_W may not be unit length; to play it safe, we blindly
-  // normalize it. Consider *not* normalizing it if it improves performance
-  // without degrading visual quality.
-  vec3 nhat_W = normalize(n_W);
+#ifdef ENVIRONMENT_MAP
+uniform samplerCube radiance_cube;
+uniform samplerCube specular_cube;
+uniform sampler2D dfg_table;
+uniform vec3 irradiance_sh[9];
+uniform float environment_intensity;
 
-  vec3 illum = vec3(0.0, 0.0, 0.0);
-  for (int i = 0; i < LIGHT_COUNT; ++i) {
-    illum += GetLightIllumination(lights[i], nhat_W);
-  }
-  return vec4(illum * diffuse.rgb, diffuse.a);
+// E(n)/π for the environment map, from its spherical harmonic coefficients.
+// Must be kept consistent with EvalIrradianceSh() in internal_pbr.cc.
+vec3 EvalIrradiance(vec3 n) {
+  vec3 result = irradiance_sh[0] * 0.282095 +
+                irradiance_sh[1] * (0.488603 * n.y) +
+                irradiance_sh[2] * (0.488603 * n.z) +
+                irradiance_sh[3] * (0.488603 * n.x) +
+                irradiance_sh[4] * (1.092548 * n.x * n.y) +
+                irradiance_sh[5] * (1.092548 * n.y * n.z) +
+                irradiance_sh[6] * (0.315392 * (3.0 * n.z * n.z - 1.0)) +
+                irradiance_sh[7] * (1.092548 * n.x * n.z) +
+                irradiance_sh[8] * (0.546274 * (n.x * n.x - n.y * n.y));
+  return max(result, vec3(0.0));
 }
 
-)""";
-
- private:
-  GLint GetLightFieldLocation(int index, std::string field_name) const {
-    DRAKE_ASSERT(index >= 0 && index < light_count_);
-    return GetUniformLocation(fmt::format("lights[{}].{}", index, field_name));
+// The environment's radiance, pre-convolved for the given roughness, in the
+// direction R.
+vec3 SampleSpecular(vec3 R, float perceptual_roughness) {
+#if SPECULAR_LEVELS > 1
+  float lod = perceptual_roughness * float(SPECULAR_LEVELS - 1);
+  if (lod < 1.0) {
+    // For the smoothest surfaces, blend from the full-resolution radiance.
+    return mix(textureLod(radiance_cube, R, 0.0).rgb,
+               textureLod(specular_cube, R, 1.0).rgb, lod);
   }
-
-  void DoConfigureUniforms() final {
-    T_WM_normals_loc_ = GetUniformLocation("T_WM_normals");
-    T_WM_loc_ = GetUniformLocation("T_WM");
-    X_WC_loc_ = GetUniformLocation("X_WC");
-    if (!shadow_light_indices_.empty()) {
-      shadow_map_loc_ = GetUniformLocation("shadow_map");
-      shadow_matrices_loc_ = GetUniformLocation("shadow_T_DlightW[0]");
-    }
-    DoConfigureMoreUniforms();
-  }
-
-  void DoSetModelViewMatrix(const Matrix4f& X_CW, const Matrix4f& T_WM,
-                            const Matrix3f& N_WM) const override {
-    glUniformMatrix3fv(T_WM_normals_loc_, 1, GL_FALSE, N_WM.data());
-    glUniformMatrix4fv(T_WM_loc_, 1, GL_FALSE, T_WM.data());
-
-    Matrix4f X_WC = Eigen::Matrix4f::Identity();
-    X_WC.block<3, 3>(0, 0) = X_CW.block<3, 3>(0, 0).transpose();
-    X_WC.block<3, 1>(0, 3) = X_WC.block<3, 3>(0, 0) * (-X_CW.block<3, 1>(0, 3));
-    glUniformMatrix4fv(X_WC_loc_, 1, GL_FALSE, X_WC.data());
-  }
-
-  void SetLightParameters(int index, const LightParameter& light) const {
-    glUniform1i(GetLightFieldLocation(index, "type"),
-                static_cast<int>(render::light_type_from_string(light.type)));
-    if (!shadow_light_indices_.empty()) {
-      const auto iter = std::find(shadow_light_indices_.begin(),
-                                  shadow_light_indices_.end(), index);
-      const int shadow_map_layer =
-          iter == shadow_light_indices_.end()
-              ? -1
-              : static_cast<int>(iter - shadow_light_indices_.begin());
-      glUniform1i(GetLightFieldLocation(index, "shadow_map_layer"),
-                  shadow_map_layer);
-    }
-    Vector3f color = light.color.rgba().head<3>().cast<float>();
-    glUniform3fv(GetLightFieldLocation(index, "color"), 1, color.data());
-    Eigen::Vector4f position;
-    position.head<3>() = light.position.cast<float>();
-    const render::LightFrame frame =
-        render::light_frame_from_string(light.frame);
-    position(3) = frame == render::LightFrame::kWorld ? 0.0f : 1.0f;
-    glUniform4fv(GetLightFieldLocation(index, "position"), 1, position.data());
-    Vector3f atten_coeff = light.attenuation_values.cast<float>();
-    glUniform3fv(GetLightFieldLocation(index, "atten_coeff"), 1,
-                 atten_coeff.data());
-    glUniform1f(GetLightFieldLocation(index, "intensity"),
-                static_cast<float>(light.intensity));
-
-    if (light.type == "spot") {
-      // Note: Using the cosine here to speed up the shader so it doesn't have
-      // to use cos or acos internally.
-      glUniform1f(GetLightFieldLocation(index, "cos_half_angle"),
-                  static_cast<float>(cos(light.cone_angle * (M_PI / 180.0))));
-    }
-
-    if (light.type != "point") {
-      Vector3f direction = light.direction.cast<float>();
-      glUniform3fv(GetLightFieldLocation(index, "dir"), 1, direction.data());
-    }
-  }
-
-  // The location of the "T_WM_normals" uniform in the shader. This transforms
-  // the *normals* to the world frame.
-  GLint T_WM_normals_loc_{};
-
-  // The location of the "T_WM" uniform in the shader.
-  GLint T_WM_loc_{};
-
-  // The transform between world and camera frame (used for transforming light
-  // positions defined in the camera frame).
-  GLint X_WC_loc_{};
-
-  int light_count_{};
-  std::vector<int> shadow_light_indices_;
-  GLint shadow_map_loc_{};
-  GLint shadow_matrices_loc_{};
-};
-
-/* The built-in shader for Rgba diffuse colored objects. This shader supports
- all geometries; it uses the material's diffuse color and ignores any diffuse
- map. */
-class DefaultRgbaColorShader final : public LightingShader {
- public:
-  DRAKE_DEFAULT_COPY_AND_MOVE_AND_ASSIGN(DefaultRgbaColorShader);
-
-  DefaultRgbaColorShader(const std::vector<LightParameter>& lights,
-                         bool cast_shadows)
-      : LightingShader(lights, cast_shadows) {
-    LoadFromSources(
-        fmt::format("{}{}", VertexShaderSource(), kVertexShader),
-        fmt::format("{}{}", FragmentShaderSource(), kFragmentShader));
-    SetAllLights(lights);
-  }
-
-  void SetInstanceParameters(const ShaderProgramData& data) const final {
-    glUniform4fv(diffuse_color_loc_, 1,
-                 data.value().get_value<Vector4<float>>().data());
-  }
-
- private:
-  void DoConfigureMoreUniforms() final {
-    diffuse_color_loc_ = GetUniformLocation("diffuse_color");
-  }
-
-  std::unique_ptr<ShaderProgram> DoClone() const final {
-    return make_unique<DefaultRgbaColorShader>(*this);
-  }
-
-  std::optional<ShaderProgramData> DoCreateProgramData(
-      const PerceptionProperties&, const RenderMaterial& material) const final {
-    const Vector4<float> v4 = material.diffuse.rgba().template cast<float>();
-    return ShaderProgramData{shader_id(), AbstractValue::Make(v4)};
-  }
-
-  // The location of the "diffuse_color" uniform in the shader.
-  GLint diffuse_color_loc_{};
-
-  // For diffuse color, we only need to transform the vertex data and use the
-  // diffuse color in the fragment shader. So, we'll simply invoke the lighting
-  // function.
-  static constexpr char kVertexShader[] = R"""(
-void main() {
-  PrepareLighting();
-})""";
-
-  // Simply illuminate the diffuse color at the fragment and output it.
-  static constexpr char kFragmentShader[] = R"""(
-uniform vec4 diffuse_color;
-out vec4 color;
+  return textureLod(specular_cube, R, lod).rgb;
+#else
+  return textureLod(radiance_cube, R, 0.0).rgb;
+#endif
+}
+#endif  // ENVIRONMENT_MAP
 
 void main() {
-  if (diffuse_color.a == 0.0) {
-    discard;
-  }
-  color = GetIlluminatedColor(diffuse_color);
-})""";
-};
-
-/* The built-in shader for texture diffuse colored objects. This shader supports
- all geometries whose material has a diffuse map (an on-disk path or a key into
- the texture library) that the texture library can provide. */
-class DefaultTextureColorShader final : public LightingShader {
- public:
-  DRAKE_DEFAULT_COPY_AND_MOVE_AND_ASSIGN(DefaultTextureColorShader);
-
-  /* Constructs the texture shader with the given library. The library will be
-   used to access OpenGl textures.
-
-   When the RenderEngineGl is cloned, instances of this shader program are
-   likewise cloned, each with a shared ptr to the *same* texture library. This
-   is alright, because the owning RenderEngineGl instances share that library
-   as well -- so the shader program instances are consistent with the render
-   engine instances. */
-  DefaultTextureColorShader(shared_ptr<TextureLibrary> library,
-                            const std::vector<LightParameter>& lights,
-                            bool cast_shadows)
-      : LightingShader(lights, cast_shadows), library_(std::move(library)) {
-    DRAKE_DEMAND(library_ != nullptr);
-    LoadFromSources(
-        fmt::format("{}{}", VertexShaderSource(), kVertexShader),
-        fmt::format("{}{}", FragmentShaderSource(), kFragmentShader));
-    SetAllLights(lights);
-  }
-
-  void SetInstanceParameters(const ShaderProgramData& data) const final {
-    glActiveTexture(GL_TEXTURE0);
-    glUniform1i(diffuse_map_loc_, 0);  // This texture is GL_TEXTURE0.
-    const auto& my_data = data.value().get_value<InstanceData>();
-    glBindTexture(GL_TEXTURE_2D, my_data.texture_id);
-    glUniform4fv(diffuse_color_loc_, 1, my_data.diffuse_color.data());
-    glUniform2fv(diffuse_scale_loc_, 1, my_data.texture_scale.data());
-    glUniform1i(texture_flip_loc_, my_data.flip_y);
-  }
-
- private:
-  void DoConfigureMoreUniforms() final {
-    diffuse_map_loc_ = GetUniformLocation("diffuse_map");
-    diffuse_color_loc_ = GetUniformLocation("diffuse_color");
-    diffuse_scale_loc_ = GetUniformLocation("diffuse_map_scale");
-    texture_flip_loc_ = GetUniformLocation("texture_flip_y");
-  }
-
-  std::unique_ptr<ShaderProgram> DoClone() const final {
-    return make_unique<DefaultTextureColorShader>(*this);
-  }
-
-  struct InstanceData {
-    GLuint texture_id{};
-    Vector4<float> diffuse_color;
-    Vector2<float> texture_scale;
-    bool flip_y{};
-  };
-
-  std::optional<ShaderProgramData> DoCreateProgramData(
-      const PerceptionProperties& properties,
-      const RenderMaterial& material) const final {
-    const std::optional<string> file_name = std::visit<std::optional<string>>(
-        overloaded{[](const auto&) -> std::optional<string> {
-                     // No map, or an in-memory file the library can't access.
-                     return std::nullopt;
-                   },
-                   [](const fs::path& path) -> std::optional<string> {
-                     return path.string();
-                   },
-                   [](const TextureKey& key) -> std::optional<string> {
-                     return key.value;
-                   }},
-        material.diffuse_map);
-    if (!file_name.has_value() || file_name->empty()) return std::nullopt;
-
-    std::optional<GLuint> texture_id = library_->GetTextureId(*file_name);
-    if (!texture_id.has_value()) return std::nullopt;
-
-    // In constructing the material with a texture map, the UVs have already
-    // been validated.
-
-    // The diffuse_scale isn't part of RenderMaterial; it remains a property.
-    const auto& scale = properties.GetPropertyOrDefault(
-        "phong", "diffuse_scale", Vector2d(1, 1));
-    return ShaderProgramData{
-        shader_id(), AbstractValue::Make(InstanceData{
-                         *texture_id, material.diffuse.rgba().cast<float>(),
-                         scale.cast<float>(), material.flip_y})};
-  }
-
-  std::shared_ptr<TextureLibrary> library_{};
-
-  // The location of the "diffuse_map" uniform in the shader.
-  GLint diffuse_map_loc_{};
-
-  // The location of the "diffuse_color" uniform in the shader.
-  GLint diffuse_color_loc_{};
-
-  // The location of the "diffuse_scale" uniform in the shader.
-  GLint diffuse_scale_loc_{};
-
-  // The location of the "texture_flip_y" uniform in the shader.
-  GLint texture_flip_loc_{};
-
-  // For diffuse *map*, we need to propagate texture coordinates along with
-  // transforming the vertex data. So, invoke the lighting function and output
-  // texture coordinates.
-  static constexpr char kVertexShader[] = R"""(
-layout(location = 2) in vec2 tex_coord_in;
-out vec2 tex_coord;
-void main() {
-  PrepareLighting();
-  // TODO(SeanCurtis-TRI): Support transforms for texture coordinates.
-  tex_coord = tex_coord_in;
-})""";
-
-  // We define the diffuse color by modulating the diffuse_map with the material
-  // color and then illuminate it.
-  static constexpr char kFragmentShader[] = R"""(
-uniform sampler2D diffuse_map;
-uniform vec4 diffuse_color;
-uniform vec2 diffuse_map_scale;
-uniform bool texture_flip_y;
-in vec2 tex_coord;
-out vec4 color;
-
-void main() {
-  // Note: We're clipping the texture coordinates *here* using fract() rather
-  //  than setting the texture to GL_REPEAT. Setting it GL_REPEAT can lead to
-  //  unsightly visual artifacts when a texture is supposed to exactly align
-  //  with a triangle edge, but there are floating point errors in interpolation
-  //  which cause the texture to be sampled on the other side.
-  vec2 uv = fract(tex_coord * diffuse_map_scale);
-  if (texture_flip_y) {
-    uv.y = 1.0 - uv.y;
-  }
-  vec4 rgba = diffuse_color * texture(diffuse_map, uv);
+  vec4 rgba = base_color;
+#ifdef BASE_COLOR_MAP
+  vec4 texel = SampleMap(base_color_map, 1);
+  rgba *= vec4(SrgbToLinear(texel.rgb), texel.a);
+#endif
   if (rgba.a == 0.0) {
     discard;
   }
-  color = GetIlluminatedColor(rgba);
-})""";
+
+  float perceptual_roughness = roughness;
+  float metalness = metallic;
+#ifdef METALLIC_ROUGHNESS_MAP
+  vec4 mr = SampleMap(metallic_roughness_map, 2);
+  perceptual_roughness *= mr.g;
+  metalness *= mr.b;
+#endif
+  perceptual_roughness = clamp(perceptual_roughness, MIN_ROUGHNESS, 1.0);
+  metalness = clamp(metalness, 0.0, 1.0);
+  float alpha = perceptual_roughness * perceptual_roughness;
+
+  // NOTE: Depending on triangle size and variance of normal direction over
+  // that triangle, n_W may not be unit length; to play it safe, we blindly
+  // normalize it.
+  vec3 N = normalize(n_W);
+#ifdef NORMAL_MAP
+  vec3 tn = SampleMap(normal_map, 4).xyz * 2.0 - 1.0;
+  tn.xy *= normal_scale;
+  N = PerturbNormal(N, normalize(tn));
+#endif
+  vec3 V = normalize(X_WC[3].xyz - p_WV);
+  float NoV = clamp(dot(N, V), 1e-4, 1.0);
+
+  vec3 diffuse_color = rgba.rgb * (1.0 - metalness);
+  vec3 F0 = mix(vec3(0.04), rgba.rgb, metalness);
+
+  vec3 radiance = vec3(0.0);
+#if LIGHT_COUNT > 0
+  for (int i = 0; i < LIGHT_COUNT; ++i) {
+    vec3 L;
+    vec3 incident = GetIncidentRadiance(lights[i], N, L);
+    radiance += ShadeLight(incident, L, N, V, NoV, diffuse_color, F0, alpha);
+  }
+#endif
+
+#ifdef ENVIRONMENT_MAP
+  float occlusion = 1.0;
+#ifdef OCCLUSION_MAP
+  occlusion = 1.0 + occlusion_strength *
+                        (SampleMap(occlusion_map, 8).r - 1.0);
+#endif
+  vec2 dfg = texture(dfg_table, vec2(NoV, perceptual_roughness)).rg;
+  vec3 R = reflect(-V, N);
+  vec3 environment =
+      diffuse_color * EvalIrradiance(N) +
+      SampleSpecular(R, perceptual_roughness) * (F0 * dfg.x + dfg.y);
+  radiance += environment * (environment_intensity * occlusion);
+#endif
+
+  vec3 emitted = emissive;
+#ifdef EMISSIVE_MAP
+  emitted *= SrgbToLinear(SampleMap(emissive_map, 16).rgb);
+#endif
+  radiance += emitted;
+
+  color = vec4(radiance, rgba.a);
+}
+)""";
 };
 
 /* A position-only shader for populating shadow-map depth attachments. */
@@ -713,7 +929,7 @@ class DefaultDepthShader final : public ShaderProgram {
   }
 
   std::optional<ShaderProgramData> DoCreateProgramData(
-      const PerceptionProperties&, const RenderMaterial&) const final {
+      const PerceptionProperties&, const GlMaterial&) const final {
     // The depth shader supports all geometries, but requires no data.
     return ShaderProgramData{shader_id(), nullptr};
   }
@@ -807,8 +1023,7 @@ class DefaultLabelShader final : public ShaderProgram {
   }
 
   std::optional<ShaderProgramData> DoCreateProgramData(
-      const PerceptionProperties& properties,
-      const RenderMaterial&) const final {
+      const PerceptionProperties& properties, const GlMaterial&) const final {
     return ShaderProgramData{shader_id(),
                              AbstractValue::Make(label_encoder_(properties))};
   }
@@ -1458,15 +1673,41 @@ std::optional<ShadowCameraTransforms> CalcDirectionalShadowCameraTransforms(
   return result;
 }
 
-// We want to make sure the lights are as clean as possible. So, we'll
-// re-normalize unit vectors (where possible). We're not testing for "bad"
-// values because those values which *might* be considered "bad" can be used
-// by users for debugging.
-RenderEngineGlParams CleanupLights(RenderEngineGlParams params) {
+// The valid values of RenderEngineGlParams::tone_mapping. The index of the
+// name is the value of TONE_MAP in kToneMapShader.
+constexpr std::array<std::string_view, 5> kToneMappingNames = {
+    "none", "reinhard", "aces", "khronos_pbr_neutral", "agx"};
+
+int GetToneMappingIndex(const std::string& name) {
+  for (int i = 0; i < ssize(kToneMappingNames); ++i) {
+    if (kToneMappingNames[i] == name) return i;
+  }
+  throw std::runtime_error(fmt::format(
+      "RenderEngineGl: unsupported tone_mapping value '{}'; it must be one of "
+      "'{}'.",
+      name, fmt::join(kToneMappingNames, "', '")));
+}
+
+// Validates the parameters and makes sure the lights are as clean as possible:
+// we re-normalize unit vectors (where possible). We're not testing for "bad"
+// light values because those values which *might* be considered "bad" can be
+// used by users for debugging.
+RenderEngineGlParams ValidateAndCleanParameters(RenderEngineGlParams params) {
   if (params.shadow_map_size <= 0) {
     throw std::runtime_error(
         "RenderEngineGl shadow_map_size must be positive.");
   }
+  if (!(params.exposure > 0)) {
+    throw std::runtime_error(
+        fmt::format("RenderEngineGl exposure must be positive; it is {}.",
+                    params.exposure));
+  }
+  if (!(params.environment_intensity >= 0)) {
+    throw std::runtime_error(fmt::format(
+        "RenderEngineGl environment_intensity must be non-negative; it is {}.",
+        params.environment_intensity));
+  }
+  GetToneMappingIndex(params.tone_mapping);
   for (auto& light : params.lights) {
     if (light.type != "point") {
       const double dir_magnitude = light.direction.norm();
@@ -1480,18 +1721,177 @@ RenderEngineGlParams CleanupLights(RenderEngineGlParams params) {
   return params;
 }
 
+// Reports the path to the environment map's image, if an environment map with
+// an image has been specified.
+std::optional<std::string> GetEnvironmentMapPath(
+    const RenderEngineGlParams& params) {
+  if (!params.environment_map.has_value()) return std::nullopt;
+  if (!std::holds_alternative<EquirectangularMap>(
+          params.environment_map->texture)) {
+    log()->warn(
+        "RenderEngineGl has been configured to use an environment map, but "
+        "no equirectangular texture has been provided; it will be ignored.");
+    return std::nullopt;
+  }
+  return std::get<EquirectangularMap>(params.environment_map->texture).path;
+}
+
+// Creates the GlMaterial for the given RenderMaterial, applying the ("pbr", *)
+// properties for the quantities RenderMaterial doesn't define.
+GlMaterial MakeGlMaterial(const RenderMaterial& material,
+                          const PerceptionProperties& properties) {
+  GlMaterial result{material};
+  result.metallic =
+      properties.GetPropertyOrDefault("pbr", "metallic", result.metallic);
+  result.roughness =
+      properties.GetPropertyOrDefault("pbr", "roughness", result.roughness);
+  return result;
+}
+
+// Draws the environment map's radiance in the background (into the high
+// dynamic range render target). The view direction for each pixel is
+// reconstructed from the camera intrinsics; note that gl_FragCoord is measured
+// in the render target's memory layout, in which row zero is the top row of
+// the output image.
+constexpr char kSkyboxShader[] = R"""(
+#version 330
+uniform samplerCube radiance_cube;
+uniform mat3 R_WC;
+uniform vec4 intrinsics;  // (fx, fy, cx, cy).
+uniform float lod;
+uniform float intensity;
+out vec4 color;
+void main() {
+  vec3 dir_C = vec3((gl_FragCoord.x - intrinsics.z) / intrinsics.x,
+                    (gl_FragCoord.y - intrinsics.w) / intrinsics.y, 1.0);
+  color = vec4(textureLod(radiance_cube, R_WC * dir_C, lod).rgb * intensity,
+               1.0);
+}
+)""";
+
+// Maps the high dynamic range (linear, premultiplied alpha) render target into
+// the displayable, sRGB-encoded output image. Pixels not fully covered by
+// geometry (or the skybox) are composited (in linear space) over the clear
+// color; uncovered pixels are exactly the clear color.
+constexpr char kToneMapShader[] = R"""(
+uniform sampler2D hdr_image;
+uniform float exposure;
+uniform vec4 clear_color;  // sRGB-encoded.
+out vec4 color;
+
+vec3 SrgbToLinear(vec3 c) {
+  return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)),
+             step(vec3(0.04045), c));
+}
+
+vec3 LinearToSrgb(vec3 c) {
+  return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055,
+             step(vec3(0.0031308), c));
+}
+
+#if TONE_MAP == 1
+// Reinhard, Stark, Shirley, and Ferwerda 2002, "Photographic Tone Reproduction
+// for Digital Images" (the simple operator, applied per channel).
+vec3 ToneMap(vec3 x) { return x / (1.0 + x); }
+#elif TONE_MAP == 2
+// Narkowicz 2015, "ACES Filmic Tone Mapping Curve".
+vec3 ToneMap(vec3 x) {
+  return (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+}
+#elif TONE_MAP == 3
+// Khronos PBR Neutral tone mapper:
+// https://github.com/KhronosGroup/ToneMapping/tree/main/PBR_Neutral
+vec3 ToneMap(vec3 color) {
+  const float start_compression = 0.8 - 0.04;
+  const float desaturation = 0.15;
+  float x = min(color.r, min(color.g, color.b));
+  float offset = x < 0.08 ? x - 6.25 * x * x : 0.04;
+  color -= offset;
+  float peak = max(color.r, max(color.g, color.b));
+  if (peak < start_compression) return color;
+  const float d = 1.0 - start_compression;
+  float new_peak = 1.0 - d * d / (peak + d - start_compression);
+  color *= new_peak / peak;
+  float g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
+  return mix(color, new_peak * vec3(1.0), g);
+}
+#elif TONE_MAP == 4
+// The AgX operator with its default "base" look, as approximated by Benjamin
+// Wrensch (2023), "Minimal AgX Implementation":
+// https://iolite-engine.com/blog_posts/minimal_agx_implementation
+vec3 AgxContrast(vec3 x) {
+  vec3 x2 = x * x;
+  vec3 x4 = x2 * x2;
+  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x +
+         0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+vec3 ToneMap(vec3 x) {
+  const mat3 agx_mat = mat3(
+      0.842479062253094, 0.0423282422610123, 0.0423756549057051,
+      0.0784335999999992, 0.878468636469772, 0.0784336,
+      0.0792237451477643, 0.0791661274605434, 0.879142973793104);
+  const mat3 agx_mat_inv = mat3(
+      1.19687900512017, -0.0528968517574562, -0.0529716355144438,
+      -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
+      -0.0990297440797205, -0.0989611768448433, 1.15107367264116);
+  const float min_ev = -12.47393;
+  const float max_ev = 4.026069;
+  x = agx_mat * x;
+  x = clamp(log2(max(x, vec3(1e-10))), min_ev, max_ev);
+  x = (x - min_ev) / (max_ev - min_ev);
+  x = AgxContrast(x);
+  x = agx_mat_inv * x;
+  // The result is display-encoded (with a 2.2 gamma); we return it to linear
+  // so that it is uniformly encoded with the other operators.
+  return pow(max(x, vec3(0.0)), vec3(2.2));
+}
+#else
+vec3 ToneMap(vec3 x) { return x; }
+#endif
+
+void main() {
+  vec4 hdr = texelFetch(hdr_image, ivec2(gl_FragCoord.xy), 0);
+  float coverage = clamp(hdr.a, 0.0, 1.0);
+  if (coverage <= 0.0) {
+    color = clear_color;
+    return;
+  }
+  // Tone map the un-premultiplied radiance.
+  vec3 mapped =
+      clamp(ToneMap(exposure * hdr.rgb / coverage), vec3(0.0), vec3(1.0));
+  vec3 linear = mapped * coverage +
+                SrgbToLinear(clear_color.rgb) * (1.0 - coverage);
+  color = vec4(LinearToSrgb(linear),
+               coverage + clear_color.a * (1.0 - coverage));
+}
+)""";
+
 }  // namespace
 
 RenderEngineGl::RenderEngineGl(RenderEngineGlParams params)
     : RenderEngine(RenderLabel::kDontCare),
       opengl_context_(make_unique<OpenGlContext>()),
       texture_library_(make_shared<TextureLibrary>()),
-      parameters_(CleanupLights(std::move(params))) {
-  // The default light parameters have been crafted to create the default
-  // "headlamp" camera.
-  fallback_lights_.push_back({});
+      parameters_(ValidateAndCleanParameters(std::move(params))) {
   // Configuration of basic OpenGl state.
   opengl_context_->MakeCurrent();
+
+  CreateScreenPassResources();
+
+  const std::optional<std::string> environment_path =
+      GetEnvironmentMapPath(parameters_);
+  if (environment_path.has_value()) {
+    environment_ = std::make_shared<const EnvironmentMapTextures>(
+        MakeEnvironmentMapTextures(LoadEquirectangularImage(*environment_path),
+                                   screen_vertex_array_));
+    if (parameters_.environment_map->skybox) {
+      skybox_pass_ = make_unique<ScreenPassProgram>(kSkyboxShader);
+    }
+  } else {
+    // The default light parameters have been crafted to create the default
+    // "headlamp" camera. An environment map replaces the head lamp.
+    fallback_lights_.push_back({});
+  }
 
   InitGlState();
 
@@ -1506,18 +1906,10 @@ RenderEngineGl::RenderEngineGl(RenderEngineGlParams params)
     }
   }
 
-  // Color shaders. See documentation on GetShaderProgram. We want color from
-  // texture to be "more preferred" than color from rgba, so we add the
-  // texture color shader *after* the rgba color shader.
-  const auto& lights = active_lights();
-  auto rgba_shader =
-      make_unique<DefaultRgbaColorShader>(lights, parameters_.cast_shadows);
-  auto texture_shader = make_unique<DefaultTextureColorShader>(
-      texture_library_, lights, parameters_.cast_shadows);
-  DRAKE_DEMAND(texture_shader->shadow_light_indices() ==
-               rgba_shader->shadow_light_indices());
-  AddShader(std::move(rgba_shader), RenderType::kColor);
-  AddShader(std::move(texture_shader), RenderType::kColor);
+  // Color shaders. The color shader without any textures is always present;
+  // shaders for materials with textures are added as needed (see
+  // EnsureColorShader()).
+  AddShader(MakeColorShader(0), RenderType::kColor);
   MaybeAllocateShadowMapResources();
 
   // Depth shaders -- a single shader that accepts all geometry.
@@ -1556,6 +1948,11 @@ RenderEngineGl::~RenderEngineGl() {
     }
   }
   if (shadow_shader_ != nullptr) shadow_shader_->Free();
+  if (skybox_pass_ != nullptr) skybox_pass_->Free();
+  if (tone_map_pass_ != nullptr) tone_map_pass_->Free();
+  if (screen_vertex_array_ != 0) {
+    glDeleteVertexArrays(1, &screen_vertex_array_);
+  }
   if (shadow_frame_buffer_ != 0) {
     glDeleteFramebuffers(1, &shadow_frame_buffer_);
   }
@@ -1632,14 +2029,20 @@ void RenderEngineGl::InitGlState() {
   glEnable(GL_CULL_FACE);
   glCullFace(GL_BACK);
   glClipControl(GL_UPPER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+  // Environment map lookups filter across cube map faces.
+  glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
   glClearDepth(1.0);
   glEnable(GL_DEPTH_TEST);
   // Generally, there should be no blending for depth and label images. We'll
   // selectively enable blending for color images.
   glDisable(GL_BLEND);
-  // We blend the rgb values (the first two parameters), but simply accumulate
-  // transparency (the last two parameters).
-  glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE);
+  // Color images are rendered into a high dynamic range target cleared to
+  // transparent black. Blending the rgb values (the first two parameters)
+  // produces premultiplied colors; the alpha values (the last two parameters)
+  // accumulate the coverage, as with the standard "over" operator. See
+  // kToneMapShader for how the result is composited over the clear color.
+  glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE,
+                      GL_ONE_MINUS_SRC_ALPHA);
 }
 
 void RenderEngineGl::ImplementMeshesForSource(void* user_data,
@@ -1656,12 +2059,18 @@ void RenderEngineGl::ImplementMeshesForSource(void* user_data,
     // If there is a material associated with the mesh, we will use it.
     // Otherwise, we recreate the fallback material based on user data and
     // defaults.
-    const RenderMaterial material =
-        gl_mesh.mesh_material.has_value()
-            ? *gl_mesh.mesh_material
-            : *MaybeMakeMeshFallbackMaterial(
-                  data.properties, filename, parameters_.default_diffuse,
-                  drake::internal::DiagnosticPolicy(), gl_mesh.uv_state);
+    GlMaterial material;
+    if (gl_mesh.mesh_material.has_value()) {
+      material = gl_mesh.material_is_complete
+                     ? *gl_mesh.mesh_material
+                     : MakeGlMaterial(*gl_mesh.mesh_material, data.properties);
+    } else {
+      material = MakeGlMaterial(
+          *MaybeMakeMeshFallbackMaterial(
+              data.properties, filename, parameters_.default_diffuse,
+              drake::internal::DiagnosticPolicy(), gl_mesh.uv_state),
+          data.properties);
+    }
     // By the time the render material gets here, its diffuse map should either
     // be a path or a key into an in-memory image already registered with the
     // texture library. It should never be MemoryFile.
@@ -1708,7 +2117,8 @@ bool RenderEngineGl::DoRegisterDeformableVisual(
     }
     RegistrationData data{id, RigidTransformd::Identity(), properties,
                           parameters_.default_diffuse};
-    AddGeometryInstance(mesh_index, &data, kUnitScale, material);
+    AddGeometryInstance(mesh_index, &data, kUnitScale,
+                        MakeGlMaterial(material, properties));
   }
   deformable_meshes_.emplace(id, std::move(gl_mesh_indices));
   return true;
@@ -1815,6 +2225,7 @@ unique_ptr<RenderEngine> RenderEngineGl::DoClone() const {
   for (auto& buffer : clone->frame_buffers_) {
     buffer.clear();
   }
+  clone->hdr_frame_buffers_.clear();
   clone->shadow_texture_ = 0;
   clone->shadow_frame_buffer_ = 0;
 
@@ -1835,6 +2246,10 @@ unique_ptr<RenderEngine> RenderEngineGl::DoClone() const {
     }
   }
   if (clone->shadow_shader_ != nullptr) clone->shadow_shader_->Relink();
+  if (clone->skybox_pass_ != nullptr) clone->skybox_pass_->Relink();
+  if (clone->tone_map_pass_ != nullptr) clone->tone_map_pass_->Relink();
+  // Vertex array objects aren't shared across contexts.
+  glGenVertexArrays(1, &clone->screen_vertex_array_);
 
   // Restore the lighting uniforms in the clone's newly linked programs.
   clone->RestoreLightingUniforms();
@@ -1999,13 +2414,59 @@ void RenderEngineGl::DoRenderColorImage(const ColorRenderCamera& camera,
 
   const std::vector<Matrix4f> shadow_matrices = RenderShadowMaps(camera);
 
-  const RenderTarget render_target =
-      GetRenderTarget(camera.core(), RenderType::kColor);
-  const Vector4<float> clear_color =
-      parameters_.default_clear_color.rgba().cast<float>();
-  glClearNamedFramebufferfv(render_target.frame_buffer, GL_COLOR, 0,
-                            clear_color.data());
+  // We render the scene's linear radiance into a high dynamic range target,
+  // and then tone map it into the color render target.
+  const RenderTarget hdr_target = GetHdrRenderTarget(camera.core());
+  const Vector4<float> transparent_black = Vector4<float>::Zero();
+  glClearNamedFramebufferfv(hdr_target.frame_buffer, GL_COLOR, 0,
+                            transparent_black.data());
   glClear(GL_DEPTH_BUFFER_BIT);
+
+  if (environment_ != nullptr) {
+    // The environment textures are bound once for all color shaders.
+    glActiveTexture(GL_TEXTURE0 + kRadianceCubeTextureUnit);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, environment_->radiance_cube);
+    glActiveTexture(GL_TEXTURE0 + kSpecularCubeTextureUnit);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, environment_->specular_cube);
+    glActiveTexture(GL_TEXTURE0 + kDfgTableTextureUnit);
+    glBindTexture(GL_TEXTURE_2D, environment_->dfg_table);
+  }
+
+  glDisable(GL_CULL_FACE);
+  glDisable(GL_DEPTH_TEST);
+  glBindVertexArray(screen_vertex_array_);
+  if (skybox_pass_ != nullptr) {
+    const auto& intrinsics = camera.core().intrinsics();
+    const Matrix3f R_WC = X_CW_.rotation().inverse().matrix().cast<float>();
+    const Vector4<float> camera_intrinsics(
+        intrinsics.focal_x(), intrinsics.focal_y(), intrinsics.center_x(),
+        intrinsics.center_y());
+    // Pick the cube map level whose texels subtend roughly the same solid
+    // angle as a pixel (at the image center) to avoid aliasing.
+    const double pixel_solid_angle =
+        1.0 / (intrinsics.focal_x() * intrinsics.focal_y());
+    const double texel_solid_angle =
+        4 * M_PI /
+        (6.0 * environment_->radiance_size * environment_->radiance_size);
+    const float lod = static_cast<float>(
+        std::max(0.0, 0.5 * std::log2(pixel_solid_angle / texel_solid_angle)));
+    skybox_pass_->Use();
+    glUniform1i(skybox_pass_->GetUniformLocation("radiance_cube"),
+                kRadianceCubeTextureUnit);
+    glUniformMatrix3fv(skybox_pass_->GetUniformLocation("R_WC"), 1, GL_FALSE,
+                       R_WC.data());
+    glUniform4fv(skybox_pass_->GetUniformLocation("intrinsics"), 1,
+                 camera_intrinsics.data());
+    glUniform1f(skybox_pass_->GetUniformLocation("lod"), lod);
+    glUniform1f(skybox_pass_->GetUniformLocation("intensity"),
+                static_cast<float>(parameters_.environment_intensity));
+    skybox_pass_->Draw();
+    skybox_pass_->Unuse();
+  }
+  glBindVertexArray(0);
+  glEnable(GL_DEPTH_TEST);
+  glEnable(GL_CULL_FACE);
+
   // We only want blending for color; not for label or depth.
   glEnable(GL_BLEND);
 
@@ -2018,15 +2479,37 @@ void RenderEngineGl::DoRenderColorImage(const ColorRenderCamera& camera,
     shader_program->Use();
     shader_program->SetProjectionMatrix(T_DcameraC);
     if (!shadow_matrices.empty()) {
-      const auto* lighting_program =
-          dynamic_pointer_cast_or_throw<const LightingShader>(
-              shader_program.get());
-      lighting_program->SetShadowMaps(shadow_texture_, shadow_matrices);
+      const auto* pbr_program =
+          dynamic_pointer_cast_or_throw<const PbrShader>(shader_program.get());
+      pbr_program->SetShadowMaps(shadow_texture_, shadow_matrices);
     }
     RenderAt(*shader_program, RenderType::kColor);
     shader_program->Unuse();
   }
   glDisable(GL_BLEND);
+
+  // Tone map the high dynamic range image into the output color target.
+  const RenderTarget render_target =
+      GetRenderTarget(camera.core(), RenderType::kColor);
+  glDisable(GL_CULL_FACE);
+  glDisable(GL_DEPTH_TEST);
+  glBindVertexArray(screen_vertex_array_);
+  tone_map_pass_->Use();
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, hdr_target.value_texture);
+  glUniform1i(tone_map_pass_->GetUniformLocation("hdr_image"), 0);
+  glUniform1f(tone_map_pass_->GetUniformLocation("exposure"),
+              static_cast<float>(parameters_.exposure));
+  const Vector4<float> clear_color =
+      parameters_.default_clear_color.rgba().cast<float>();
+  glUniform4fv(tone_map_pass_->GetUniformLocation("clear_color"), 1,
+               clear_color.data());
+  tone_map_pass_->Draw();
+  tone_map_pass_->Unuse();
+  glBindTexture(GL_TEXTURE_2D, 0);
+  glBindVertexArray(0);
+  glEnable(GL_DEPTH_TEST);
+  glEnable(GL_CULL_FACE);
 
   // Note: SetWindowVisibility must be called *after* the rendering; setting the
   // visibility is responsible for taking the target buffer and bringing it to
@@ -2138,14 +2621,18 @@ std::string RenderEngineGl::DoGetParameterYaml() const {
 void RenderEngineGl::AddPrimitiveInstance(int geometry_index, void* user_data,
                                           const Vector3d& scale) {
   const RegistrationData& data = *static_cast<RegistrationData*>(user_data);
-  AddGeometryInstance(geometry_index, user_data, scale,
-                      DefineMaterial(data.properties, data.default_diffuse));
+  AddGeometryInstance(
+      geometry_index, user_data, scale,
+      MakeGlMaterial(DefineMaterial(data.properties, data.default_diffuse),
+                     data.properties));
 }
 
 void RenderEngineGl::AddGeometryInstance(int geometry_index, void* user_data,
                                          const Vector3d& scale,
-                                         const RenderMaterial& material) {
+                                         const GlMaterial& material) {
   const RegistrationData& data = *static_cast<RegistrationData*>(user_data);
+
+  EnsureColorShader(material);
 
   // The shaders and the shadow flags below all derive the instance's
   // appearance from the same material.
@@ -2442,17 +2929,21 @@ class RenderEngineGl::GltfMeshExtractor {
     string_map<string> used_embedded_images;
     for (const auto& mesh : meshes) {
       if (!mesh.mesh_material.has_value()) continue;
-      /* Currently, we only support diffuse maps. */
-      const auto* key_ptr =
-          std::get_if<TextureKey>(&mesh.mesh_material->diffuse_map);
-      if (key_ptr != nullptr) {
-        // Note: we only have to worry about diffuse_maps that encode as keys.
-        const std::string& diffuse_map = key_ptr->value;
-        if (used_embedded_images.contains(diffuse_map)) continue;
-        if (diffuse_map.starts_with(TextureLibrary::InMemoryPrefix())) {
-          used_embedded_images[diffuse_map] =
-              std::move(all_embedded_images[diffuse_map]);
-          all_embedded_images.erase(diffuse_map);
+      const GlMaterial& material = *mesh.mesh_material;
+      for (const TextureSource* source :
+           {&material.diffuse_map, &material.metallic_roughness_map.source,
+            &material.normal_map.source, &material.occlusion_map.source,
+            &material.emissive_map.source}) {
+        const auto* key_ptr = std::get_if<TextureKey>(source);
+        // Note: we only have to worry about maps that encode as keys.
+        if (key_ptr == nullptr) continue;
+        const std::string& map_key = key_ptr->value;
+        if (used_embedded_images.contains(map_key)) continue;
+        if (map_key.starts_with(TextureLibrary::InMemoryPrefix())) {
+          const auto iter = all_embedded_images.find(map_key);
+          if (iter == all_embedded_images.end()) continue;
+          used_embedded_images[map_key] = std::move(iter->second);
+          all_embedded_images.erase(iter);
         }
       }
     }
@@ -2762,16 +3253,20 @@ class RenderEngineGl::GltfMeshExtractor {
 
     gl_mesh.mesh_material =
         MakePrimitiveMaterial(prim, model, gl_mesh, mesh_index, data);
+    // Only a material actually defined in the glTF file is a complete
+    // metallic-roughness material.
+    gl_mesh.material_is_complete =
+        prim.material >= 0 && prim.material < ssize(model.materials);
     return gl_mesh;
   }
 
-  /* Makes the RenderMaterial for the material associated with the primitive,
-   if it exists. Otherwise, returns a fallback material. */
-  RenderMaterial MakePrimitiveMaterial(const tinygltf::Primitive& prim,
-                                       const tinygltf::Model& model,
-                                       const RenderGlMesh& render_mesh,
-                                       int gltf_mesh_index,
-                                       const RegistrationData& data) {
+  /* Makes the material for the material associated with the primitive, if it
+   exists. Otherwise, returns a fallback material (see MakeRenderGlMesh()). */
+  GlMaterial MakePrimitiveMaterial(const tinygltf::Primitive& prim,
+                                   const tinygltf::Model& model,
+                                   const RenderGlMesh& render_mesh,
+                                   int gltf_mesh_index,
+                                   const RegistrationData& data) {
     if (prim.material < 0 || prim.material >= ssize(model.materials)) {
       if (prim.material >= ssize(model.materials)) {
         policy_.Warning(fmt::format(
@@ -2784,12 +3279,14 @@ class RenderEngineGl::GltfMeshExtractor {
       // texture logic and not look for a texture at that path.
       const fs::path& file_path =
           mesh_source_.is_path() ? mesh_source_.path() : fs::path();
-      return *MaybeMakeMeshFallbackMaterial(data.properties, file_path,
-                                            data.default_diffuse, policy_,
-                                            render_mesh.uv_state);
+      return MakeGlMaterial(
+          *MaybeMakeMeshFallbackMaterial(data.properties, file_path,
+                                         data.default_diffuse, policy_,
+                                         render_mesh.uv_state),
+          data.properties);
     }
 
-    RenderMaterial material;
+    GlMaterial material;
 
     const tinygltf::Material& gltf_mat = model.materials.at(prim.material);
     const tinygltf::PbrMetallicRoughness& gltf_pbr =
@@ -2799,25 +3296,69 @@ class RenderEngineGl::GltfMeshExtractor {
     const vector<double>& gltf_rgba = gltf_pbr.baseColorFactor;
     material.diffuse =
         Rgba(gltf_rgba[0], gltf_rgba[1], gltf_rgba[2], gltf_rgba[3]);
+    /* Per spec, these default to 1 (and tinygltf honors that). */
+    material.metallic = gltf_pbr.metallicFactor;
+    material.roughness = gltf_pbr.roughnessFactor;
+    if (gltf_mat.emissiveFactor.size() == 3) {
+      material.emissive =
+          Vector3d(gltf_mat.emissiveFactor[0], gltf_mat.emissiveFactor[1],
+                   gltf_mat.emissiveFactor[2]);
+    }
+    material.normal_scale = gltf_mat.normalTexture.scale;
+    material.occlusion_strength = gltf_mat.occlusionTexture.strength;
 
-    if (gltf_pbr.baseColorTexture.index < 0 ||
-        render_mesh.uv_state == UvState::kNone) {
-      /* There is no diffuse texture or no UVs for it. */
+    if (render_mesh.uv_state == UvState::kNone) {
+      /* There are no UVs for any texture. */
       return material;
     }
 
-    if (gltf_pbr.baseColorTexture.texCoord > 0) {
+    const GlTexture base_color = MakeTexture(
+        model, gltf_pbr.baseColorTexture.index,
+        gltf_pbr.baseColorTexture.texCoord, "baseColorTexture", prim.material);
+    material.diffuse_map = base_color.source;
+    material.flip_y = base_color.flip_y;
+    material.metallic_roughness_map =
+        MakeTexture(model, gltf_pbr.metallicRoughnessTexture.index,
+                    gltf_pbr.metallicRoughnessTexture.texCoord,
+                    "metallicRoughnessTexture", prim.material);
+    material.normal_map = MakeTexture(model, gltf_mat.normalTexture.index,
+                                      gltf_mat.normalTexture.texCoord,
+                                      "normalTexture", prim.material);
+    material.occlusion_map = MakeTexture(model, gltf_mat.occlusionTexture.index,
+                                         gltf_mat.occlusionTexture.texCoord,
+                                         "occlusionTexture", prim.material);
+    material.emissive_map = MakeTexture(model, gltf_mat.emissiveTexture.index,
+                                        gltf_mat.emissiveTexture.texCoord,
+                                        "emissiveTexture", prim.material);
+    return material;
+  }
+
+  /* Creates the texture reference for the glTF texture with the given index
+   (as referenced by a material's texture info). A negative index produces an
+   empty texture.
+
+   @param model           The glTF model.
+   @param texture_index   The index of the texture in the model's textures.
+   @param tex_coord       The texture info's texCoord value.
+   @param usage           The name of the material's texture property (for
+                          warning messages).
+   @param material_index  The index of the material (for warning messages). */
+  GlTexture MakeTexture(const tinygltf::Model& model, int texture_index,
+                        int tex_coord, std::string_view usage,
+                        int material_index) {
+    GlTexture result;
+    if (texture_index < 0) return result;
+
+    if (tex_coord > 0) {
       // TODO(SeanCurtis-TRI) Would this be better as a one-time warning?
       policy_.Warning(fmt::format(
           "Drake's support for glTF files only includes the \"TEXCOORD_0\" set "
-          "of texture coordinates. Material {} specifies a baseColorTexture "
-          "that references texture coordinate set {}. That texture will be "
-          "ignored. In {}.",
-          prim.material, gltf_pbr.baseColorTexture.texCoord, description_));
-      return material;
+          "of texture coordinates. Material {} specifies a {} that references "
+          "texture coordinate set {}. That texture will be ignored. In {}.",
+          material_index, usage, tex_coord, description_));
+      return result;
     }
-    const tinygltf::Texture& texture =
-        model.textures.at(gltf_pbr.baseColorTexture.index);
+    const tinygltf::Texture& texture = model.textures.at(texture_index);
     const tinygltf::Image& image = model.images.at(texture.source);
     /* We don't worry about whether the image format is supported here. It'll
      be reported downstream in the TextureLibrary. */
@@ -2829,46 +3370,45 @@ class RenderEngineGl::GltfMeshExtractor {
       - OpenGL image origin: bottom left corner.
         https://community.khronos.org/t/origin-of-texture-image-data/38792/2 */
     if (image.uri.starts_with(TextureLibrary::InMemoryPrefix())) {
-      material.diffuse_map = TextureKey{image.uri};
-      material.flip_y = false;
-    } else {
-      material.flip_y = true;
-      if (mesh_source_.is_path()) {
-        fs::path image_path = mesh_source_.path().parent_path() / image.uri;
-        material.diffuse_map = image_path.lexically_normal();
-      } else {
-        DRAKE_DEMAND(mesh_source_.is_in_memory());
-        const InMemoryMesh& mesh = mesh_source_.in_memory();
-        const auto image_source_iter = mesh.supporting_files.find(image.uri);
-        if (image_source_iter == mesh.supporting_files.end()) {
-          policy_.Warning(fmt::format(
-              "An in-memory glTF file referenced a texture as a URI ('{}') but "
-              "that wasn't available in the mesh's supporting files.",
-              image.uri));
-          material.diffuse_map = std::monostate{};
-        } else {
-          material.diffuse_map = std::visit<TextureSource>(
-              overloaded{[](const fs::path& path) {
-                           return TextureSource(path.lexically_normal());
-                         },
-                         [&library = texture_library_](const MemoryFile& file) {
-                           // In-memory images need to be loaded into the
-                           // library directly.
-                           const std::string image_key = fmt::format(
-                               "{}{}", TextureLibrary::InMemoryPrefix(),
-                               file.sha256().to_string());
-                           // Note: if multiple materials reference the
-                           // same in-memory image, it will still only be
-                           // added to the texture library once.
-                           library.AddInMemoryImage(image_key, file.contents());
-                           return TextureSource(image_key);
-                         }},
-              image_source_iter->second);
-        }
-      }
+      result.source = TextureKey{image.uri};
+      result.flip_y = false;
+      return result;
     }
-
-    return material;
+    result.flip_y = true;
+    if (mesh_source_.is_path()) {
+      fs::path image_path = mesh_source_.path().parent_path() / image.uri;
+      result.source = image_path.lexically_normal();
+      return result;
+    }
+    DRAKE_DEMAND(mesh_source_.is_in_memory());
+    const InMemoryMesh& mesh = mesh_source_.in_memory();
+    const auto image_source_iter = mesh.supporting_files.find(image.uri);
+    if (image_source_iter == mesh.supporting_files.end()) {
+      policy_.Warning(fmt::format(
+          "An in-memory glTF file referenced a texture as a URI ('{}') but "
+          "that wasn't available in the mesh's supporting files.",
+          image.uri));
+      result.source = std::monostate{};
+      return result;
+    }
+    result.source = std::visit<TextureSource>(
+        overloaded{[](const fs::path& path) {
+                     return TextureSource(path.lexically_normal());
+                   },
+                   [&library = texture_library_](const MemoryFile& file) {
+                     // In-memory images need to be loaded into the library
+                     // directly.
+                     const std::string image_key =
+                         fmt::format("{}{}", TextureLibrary::InMemoryPrefix(),
+                                     file.sha256().to_string());
+                     // Note: if multiple materials reference the same
+                     // in-memory image, it will still only be added to the
+                     // texture library once.
+                     library.AddInMemoryImage(image_key, file.contents());
+                     return TextureSource(image_key);
+                   }},
+        image_source_iter->second);
+    return result;
   }
 
   /* Returns the name of the OpenGL buffer that contains the data in the glTF
@@ -3134,7 +3674,7 @@ void RenderEngineGl::CacheFileMeshesMaybe(const MeshSource& mesh_source,
         // Only store materials defined by the mesh file; otherwise let
         // instances define their own (see ImplementMeshesForSource()).
         if (material.from_mesh_file) {
-          file_meshes.back().mesh_material = material;
+          file_meshes.back().mesh_material = GlMaterial{material};
           // The material may have an in-memory diffuse texture. We need to
           // make sure it gets registered with the texture library and the
           // materials re-expressed to access them. This needs to happen before
@@ -3391,7 +3931,7 @@ ShaderId RenderEngineGl::AddShader(std::unique_ptr<ShaderProgram> program,
 }
 
 ShaderProgramData RenderEngineGl::GetShaderProgram(
-    const PerceptionProperties& properties, const RenderMaterial& material,
+    const PerceptionProperties& properties, const GlMaterial& material,
     RenderType render_type) const {
   std::optional<ShaderProgramData> data{std::nullopt};
   for (const auto& id_shader_pair : shader_programs_[render_type]) {
@@ -3412,14 +3952,83 @@ ShaderProgramData RenderEngineGl::GetShaderProgram(
   return *data;
 }
 
+void RenderEngineGl::CreateScreenPassResources() {
+  DRAKE_ASSERT(opengl_context_->IsCurrent());
+  glGenVertexArrays(1, &screen_vertex_array_);
+  tone_map_pass_ = make_unique<ScreenPassProgram>(fmt::format(
+      "#version 330\n#define TONE_MAP {}\n{}",
+      GetToneMappingIndex(parameters_.tone_mapping), kToneMapShader));
+}
+
+std::unique_ptr<ShaderProgram> RenderEngineGl::MakeColorShader(
+    int features) const {
+  std::optional<PbrEnvironment> environment;
+  if (environment_ != nullptr) {
+    environment = PbrEnvironment{
+        .irradiance = environment_->irradiance,
+        .intensity = static_cast<float>(parameters_.environment_intensity),
+        .specular_levels = environment_->specular_levels};
+  }
+  return make_unique<PbrShader>(texture_library_, active_lights(),
+                                parameters_.cast_shadows, features,
+                                std::move(environment));
+}
+
+void RenderEngineGl::EnsureColorShader(const GlMaterial& material) {
+  const int features =
+      ResolvePbrTextures(material, texture_library_.get()).features;
+  for (const auto& [_, shader_ptr] : shader_programs_[RenderType::kColor]) {
+    const auto* pbr_program =
+        dynamic_pointer_cast_or_throw<const PbrShader>(shader_ptr.get());
+    if (pbr_program->features() == features) return;
+  }
+  AddShader(MakeColorShader(features), RenderType::kColor);
+}
+
+RenderTarget RenderEngineGl::GetHdrRenderTarget(
+    const RenderCameraCore& camera) const {
+  const auto& intrinsics = camera.intrinsics();
+  const BufferDim dim{intrinsics.width(), intrinsics.height()};
+  auto iter = hdr_frame_buffers_.find(dim);
+  if (iter == hdr_frame_buffers_.end()) {
+    RenderTarget target;
+    glCreateFramebuffers(1, &target.frame_buffer);
+    glCreateTextures(GL_TEXTURE_2D, 1, &target.value_texture);
+    glTextureStorage2D(target.value_texture, 1, GL_RGBA16F, intrinsics.width(),
+                       intrinsics.height());
+    glTextureParameteri(target.value_texture, GL_TEXTURE_MIN_FILTER,
+                        GL_NEAREST);
+    glTextureParameteri(target.value_texture, GL_TEXTURE_MAG_FILTER,
+                        GL_NEAREST);
+    glNamedFramebufferTexture(target.frame_buffer, GL_COLOR_ATTACHMENT0,
+                              target.value_texture, 0);
+    glCreateRenderbuffers(1, &target.z_buffer);
+    glNamedRenderbufferStorage(target.z_buffer, GL_DEPTH_COMPONENT,
+                               intrinsics.width(), intrinsics.height());
+    glNamedFramebufferRenderbuffer(target.frame_buffer, GL_DEPTH_ATTACHMENT,
+                                   GL_RENDERBUFFER, target.z_buffer);
+    if (glCheckNamedFramebufferStatus(target.frame_buffer, GL_FRAMEBUFFER) !=
+        GL_FRAMEBUFFER_COMPLETE) {
+      throw std::runtime_error("HDR FBO creation failed.");
+    }
+    const GLenum buffer = GL_COLOR_ATTACHMENT0;
+    glNamedFramebufferDrawBuffers(target.frame_buffer, 1, &buffer);
+    iter = hdr_frame_buffers_.insert({dim, target}).first;
+  }
+  const RenderTarget& target = iter->second;
+  glBindFramebuffer(GL_FRAMEBUFFER, target.frame_buffer);
+  glViewport(0, 0, intrinsics.width(), intrinsics.height());
+  return target;
+}
+
 void RenderEngineGl::RestoreLightingUniforms() {
   const std::vector<int>& shadow_indices = shadow_light_indices();
   for (const auto& [_, shader_ptr] : shader_programs_[RenderType::kColor]) {
-    // All color image shaders should inherit form LightingShader.
-    const auto* lighting_program =
-        dynamic_pointer_cast_or_throw<const LightingShader>(shader_ptr.get());
-    DRAKE_DEMAND(lighting_program->shadow_light_indices() == shadow_indices);
-    lighting_program->SetAllLights(active_lights());
+    // All color image shaders are PbrShaders.
+    const auto* pbr_program =
+        dynamic_pointer_cast_or_throw<const PbrShader>(shader_ptr.get());
+    DRAKE_DEMAND(pbr_program->shadow_light_indices() == shadow_indices);
+    pbr_program->SetConstantUniforms(active_lights());
   }
   MaybeAllocateShadowMapResources();
 }
@@ -3428,10 +4037,9 @@ const std::vector<int>& RenderEngineGl::shadow_light_indices() const {
   const auto& color_shaders = shader_programs_[RenderType::kColor];
   // We should always have the default color shaders defined.
   DRAKE_DEMAND(!color_shaders.empty());
-  const auto* lighting_program =
-      dynamic_pointer_cast_or_throw<const LightingShader>(
-          color_shaders.begin()->second.get());
-  return lighting_program->shadow_light_indices();
+  const auto* pbr_program = dynamic_pointer_cast_or_throw<const PbrShader>(
+      color_shaders.begin()->second.get());
+  return pbr_program->shadow_light_indices();
 }
 
 }  // namespace internal

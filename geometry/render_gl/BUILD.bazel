@@ -122,6 +122,46 @@ drake_cc_optional_library(
     ],
 )
 
+drake_cc_library(
+    name = "internal_pbr",
+    srcs = ["internal_pbr.cc"],
+    hdrs = ["internal_pbr.h"],
+    internal = True,
+    visibility = ["//visibility:private"],
+    deps = [
+        "//common:essential",
+    ],
+)
+
+drake_cc_optional_library(
+    name = "internal_environment_map",
+    opt_in_condition = ":enabled",
+    srcs = ["internal_environment_map.cc"],
+    hdrs = ["internal_environment_map.h"],
+    deps = [
+        ":internal_opengl_context",
+        ":internal_pbr",
+    ],
+    implementation_deps = [
+        ":internal_screen_pass",
+        "//common:essential",
+        "@vtk_internal//:vtkCommonCore",
+        "@vtk_internal//:vtkCommonDataModel",
+        "@vtk_internal//:vtkIOImage",
+    ],
+)
+
+drake_cc_optional_library(
+    name = "internal_gl_material",
+    opt_in_condition = ":enabled",
+    srcs = [],
+    hdrs = ["internal_gl_material.h"],
+    deps = [
+        "//common:essential",
+        "//geometry/render:render_material",
+    ],
+)
+
 drake_cc_optional_library(
     name = "internal_render_engine_gl",
     opt_in_condition = ":enabled",
@@ -133,8 +173,12 @@ drake_cc_optional_library(
         "internal_render_engine_gl.h",
     ],
     deps = [
+        ":internal_environment_map",
+        ":internal_gl_material",
         ":internal_opengl_context",
         ":internal_opengl_geometry",
+        ":internal_pbr",
+        ":internal_screen_pass",
         ":internal_shader_program",
         ":internal_shape_meshes",
         ":internal_texture_library",
@@ -178,6 +222,7 @@ drake_cc_library(
     deps = [
         "//common:name_value",
         "//geometry:rgba",
+        "//geometry/render:environment_map",
         "//geometry/render:light_parameter",
         "//geometry/render:render_label",
     ],
@@ -191,6 +236,7 @@ drake_cc_optional_library(
         "internal_shader_program.h",
     ],
     deps = [
+        ":internal_gl_material",
         ":internal_opengl_context",
         ":internal_shader_program_data",
         "//common:essential",
@@ -211,6 +257,20 @@ drake_cc_optional_library(
         "//common:copyable_unique_ptr",
         "//common:identifier",
         "//common:value",
+    ],
+)
+
+drake_cc_optional_library(
+    name = "internal_screen_pass",
+    opt_in_condition = ":enabled",
+    srcs = ["internal_screen_pass.cc"],
+    hdrs = ["internal_screen_pass.h"],
+    deps = [
+        ":internal_opengl_context",
+        "//common:essential",
+    ],
+    implementation_deps = [
+        ":internal_shader_program",
     ],
 )
 
@@ -280,11 +340,20 @@ drake_cc_googletest(
 )
 
 drake_cc_googletest(
+    name = "internal_pbr_test",
+    deps = [
+        ":internal_pbr",
+        "//common/test_utilities:eigen_matrix_compare",
+    ],
+)
+
+drake_cc_googletest(
     name = "internal_render_engine_gl_test",
     opt_in_condition = "//tools/skylark:linux",
     build_when_skipped = False,
     data = [
         "//examples/scene_graph:models",
+        "//geometry:environment_maps",
         "//geometry:test_gltf_files",
         "//geometry:test_obj_files",
         "//geometry/render:test_models",
@@ -292,6 +361,7 @@ drake_cc_googletest(
     display = True,
     rendering = True,
     deps = [
+        ":internal_pbr",
         ":internal_render_engine_gl",
         "//common:find_resource",
         "//common:temp_directory",

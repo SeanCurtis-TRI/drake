@@ -10,7 +10,7 @@
 #include "drake/geometry/geometry_roles.h"
 #include "drake/geometry/render/light_parameter.h"
 #include "drake/geometry/render/render_camera.h"
-#include "drake/geometry/render/render_material.h"
+#include "drake/geometry/render_gl/internal_gl_material.h"
 #include "drake/geometry/render_gl/internal_opengl_includes.h"
 #include "drake/geometry/render_gl/internal_shader_program_data.h"
 #include "drake/geometry/rgba.h"
@@ -20,6 +20,18 @@ namespace drake {
 namespace geometry {
 namespace render_gl {
 namespace internal {
+
+/* Compiles the given GLSL source as a shader of the given type (e.g.,
+ GL_VERTEX_SHADER) and returns its OpenGl identifier.
+ @throws std::exception if the source doesn't compile.
+ @pre An OpenGl context is bound. */
+GLuint CompileShader(GLuint shader_type, const std::string& shader_code);
+
+/* Links the two compiled shaders into a new program and returns the program's
+ OpenGl identifier. The shaders are detached (but not deleted) afterwards.
+ @throws std::exception if linking fails.
+ @pre An OpenGl context is bound. */
+GLuint LinkProgram(GLuint vertex_id, GLuint fragment_id);
 
 /* TODO(SeanCurtis-TRI) This implies a compile-time shader definition. It may
  be preferred to move away from this architecture. To do runtime shader
@@ -124,9 +136,9 @@ class ShaderProgram {
    the per-instance shader parameters.
 
    The `material` is the authoritative definition of the geometry's appearance
-   (e.g., as produced by DefineMaterial()). Shaders should derive appearance
-   (diffuse color, diffuse map, etc.) from it and *not* from any material
-   properties in `properties`. The `properties` remain available for
+   (e.g., as derived from DefineMaterial()). Shaders should derive appearance
+   (base color, base color map, metallic, etc.) from it and *not* from any
+   material properties in `properties`. The `properties` remain available for
    non-material data (e.g., the render label).
 
    The derived classes define the details in DoCreateProgramData.
@@ -137,7 +149,7 @@ class ShaderProgram {
    @pre The OpenGl context to which this program belongs has been bound. */
   std::optional<ShaderProgramData> CreateProgramData(
       const PerceptionProperties& properties,
-      const geometry::internal::RenderMaterial& material) const {
+      const GlMaterial& material) const {
     return DoCreateProgramData(properties, material);
   }
 
@@ -187,6 +199,12 @@ class ShaderProgram {
   /* Provides the location of the named shader uniform parameter.
    @throws std::exception if the named uniform isn't part of the program. */
   GLint GetUniformLocation(const std::string& uniform_name) const;
+
+  /* Variant of GetUniformLocation() which reports -1 (instead of throwing) if
+   the named uniform isn't part of the program (e.g., because the GLSL compiler
+   discarded it as unused). OpenGl silently ignores uniform values set at
+   location -1. */
+  GLint GetOptionalUniformLocation(const std::string& uniform_name) const;
 
   /* Binds the program for usage.  */
   void Use() const;
@@ -254,7 +272,7 @@ class ShaderProgram {
    by a defined ShaderProgramData (even if it's data *value* is nullptr).  */
   virtual std::optional<ShaderProgramData> DoCreateProgramData(
       const PerceptionProperties& /* properties */,
-      const geometry::internal::RenderMaterial& /* material */) const {
+      const GlMaterial& /* material */) const {
     return std::nullopt;
   }
 

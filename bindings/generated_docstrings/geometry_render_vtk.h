@@ -21,89 +21,6 @@ constexpr struct /* pydrake_doc_geometry_render_vtk */ {
   struct /* drake */ {
     // Symbol: drake::geometry
     struct /* geometry */ {
-      // Symbol: drake::geometry::EnvironmentMap
-      struct /* EnvironmentMap */ {
-        // Source: drake/geometry/render_vtk/render_engine_vtk_params.h
-        const char* doc = R"""()""";
-        // Symbol: drake::geometry::EnvironmentMap::Serialize
-        struct /* Serialize */ {
-          // Source: drake/geometry/render_vtk/render_engine_vtk_params.h
-          const char* doc =
-R"""(Passes this object to an Archive. Refer to yaml_serialization "YAML
-Serialization" for background.)""";
-        } Serialize;
-        // Symbol: drake::geometry::EnvironmentMap::skybox
-        struct /* skybox */ {
-          // Source: drake/geometry/render_vtk/render_engine_vtk_params.h
-          const char* doc =
-R"""(If true, the environment map will be rendered in a sky box. If false,
-it won't be visible in the background, but it will illuminate objects.)""";
-        } skybox;
-        // Symbol: drake::geometry::EnvironmentMap::texture
-        struct /* texture */ {
-          // Source: drake/geometry/render_vtk/render_engine_vtk_params.h
-          const char* doc =
-R"""(The texture to use for the environment map. If none is defined, there
-is no environment map.
-
-In yaml, this must be spelled out with the type tag. E.g.,
-
-
-.. raw:: html
-
-    <details><summary>Click to expand C++ code...</summary>
-
-.. code-block:: c++
-
-    {yaml}
-    environment_map:
-    skybox: true
-    texture: !EquirectangularMap
-    path: /path/to/environment_image.hdr
-
-.. raw:: html
-
-    </details>
-
-Warning:
-    This feature is considered to be **experimental** and may change
-    or be removed at any time, without any deprecation notice ahead of
-    time.
-
-Note:
-    This will change from a simple file path to a more comprehensive
-    URI soon. So, be aware you will have to change /path/image.png to
-    file:///path/image.png in the near future.)""";
-        } texture;
-        auto Serialize__fields() const {
-          return std::array{
-            std::make_pair("skybox", skybox.doc),
-            std::make_pair("texture", texture.doc),
-          };
-        }
-      } EnvironmentMap;
-      // Symbol: drake::geometry::EquirectangularMap
-      struct /* EquirectangularMap */ {
-        // Source: drake/geometry/render_vtk/render_engine_vtk_params.h
-        const char* doc = R"""()""";
-        // Symbol: drake::geometry::EquirectangularMap::Serialize
-        struct /* Serialize */ {
-          // Source: drake/geometry/render_vtk/render_engine_vtk_params.h
-          const char* doc =
-R"""(Passes this object to an Archive. Refer to yaml_serialization "YAML
-Serialization" for background.)""";
-        } Serialize;
-        // Symbol: drake::geometry::EquirectangularMap::path
-        struct /* path */ {
-          // Source: drake/geometry/render_vtk/render_engine_vtk_params.h
-          const char* doc = R"""(The path to the map file.)""";
-        } path;
-        auto Serialize__fields() const {
-          return std::array{
-            std::make_pair("path", path.doc),
-          };
-        }
-      } EquirectangularMap;
       // Symbol: drake::geometry::GltfExtension
       struct /* GltfExtension */ {
         // Source: drake/geometry/render_vtk/render_engine_vtk_params.h
@@ -238,20 +155,6 @@ e.g., render label validation).
 Raises:
     RuntimeError if kHasRenderEngineVtk is false.)""";
       } MakeRenderEngineVtk;
-      // Symbol: drake::geometry::NullTexture
-      struct /* NullTexture */ {
-        // Source: drake/geometry/render_vtk/render_engine_vtk_params.h
-        const char* doc =
-R"""((Internal use only) A place holder indicating that no texture has been
-provided for environment map (and, therefore, no environment map).)""";
-        // Symbol: drake::geometry::NullTexture::Serialize
-        struct /* Serialize */ {
-          // Source: drake/geometry/render_vtk/render_engine_vtk_params.h
-          const char* doc =
-R"""(Passes this object to an Archive. Refer to yaml_serialization "YAML
-Serialization" for background.)""";
-        } Serialize;
-      } NullTexture;
       // Symbol: drake::geometry::RenderEngineVtkParams
       struct /* RenderEngineVtkParams */ {
         // Source: drake/geometry/render_vtk/render_engine_vtk_params.h

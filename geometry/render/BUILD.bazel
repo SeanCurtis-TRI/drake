@@ -20,6 +20,7 @@ drake_cc_package_library(
     visibility = ["//visibility:public"],
     deps = [
         ":colorize_image",
+        ":environment_map",
         ":light_parameter",
         ":render_camera",
         ":render_engine",
@@ -38,6 +39,14 @@ drake_cc_library(
         "//common:essential",
         "//geometry:rgba",
         "//systems/sensors:image",
+    ],
+)
+
+drake_cc_library(
+    name = "environment_map",
+    hdrs = ["environment_map.h"],
+    deps = [
+        "//common:name_value",
     ],
 )
 

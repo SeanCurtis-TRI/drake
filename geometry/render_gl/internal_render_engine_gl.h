@@ -18,8 +18,11 @@
 #include "drake/geometry/render/render_material.h"
 #include "drake/geometry/render/render_mesh.h"
 #include "drake/geometry/render_gl/internal_buffer_dim.h"
+#include "drake/geometry/render_gl/internal_environment_map.h"
+#include "drake/geometry/render_gl/internal_gl_material.h"
 #include "drake/geometry/render_gl/internal_opengl_context.h"
 #include "drake/geometry/render_gl/internal_opengl_geometry.h"
+#include "drake/geometry/render_gl/internal_screen_pass.h"
 #include "drake/geometry/render_gl/internal_shader_program.h"
 #include "drake/geometry/render_gl/internal_shape_meshes.h"
 #include "drake/geometry/render_gl/internal_texture_library.h"
@@ -227,7 +230,7 @@ class RenderEngineGl final : public render::RenderEngine, private ShapeReifier {
   // @param material         The resolved material for the instance.
   void AddGeometryInstance(int geometry_index, void* user_data,
                            const Vector3<double>& scale,
-                           const geometry::internal::RenderMaterial& material);
+                           const GlMaterial& material);
 
   // Adds an instance of a primitive shape (i.e., one whose material is defined
   // purely by its perception properties) with its material resolved by
@@ -331,11 +334,26 @@ class RenderEngineGl final : public render::RenderEngine, private ShapeReifier {
   // case, we exploit the behind-the-scenes knowledge that Identifiers are
   // monotonically increasing. So, the shader that is added last implicitly is
   // more preferred than the earlier shader.
-  ShaderProgramData GetShaderProgram(
-      const PerceptionProperties& properties,
-      const geometry::internal::RenderMaterial& material,
-      RenderType render_type) const;
+  ShaderProgramData GetShaderProgram(const PerceptionProperties& properties,
+                                     const GlMaterial& material,
+                                     RenderType render_type) const;
 
+  // Makes sure there is a color shader which accepts the given material (the
+  // color shaders are specialized on the set of textures the material uses).
+  void EnsureColorShader(const GlMaterial& material);
+
+  // Creates a color shader for the given set of PbrTextureBit flags (see the
+  // .cc file).
+  std::unique_ptr<ShaderProgram> MakeColorShader(int features) const;
+
+  // Creates the screen-pass programs (and the vertex array object they need)
+  // for this engine's OpenGl context.
+  // @pre `this` engine's OpenGl context is bound.
+  void CreateScreenPassResources();
+
+  // The lights used to illuminate the scene: the parameter lights, if any.
+  // Otherwise, the default "head lamp" -- unless there is an environment map
+  // (in which case, there are no lights).
   const std::vector<render::LightParameter>& active_lights() const {
     if (active_lights_ == nullptr) {
       active_lights_ = parameters_.lights.size() > 0 ? &parameters_.lights
@@ -344,7 +362,8 @@ class RenderEngineGl final : public render::RenderEngine, private ShapeReifier {
     return *active_lights_;
   }
 
-  // Restores the lighting uniforms after the cloned shaders have been relinked.
+  // Restores the constant uniforms (lights, environment map) after the cloned
+  // shaders have been relinked.
   void RestoreLightingUniforms();
 
   // Returns the indices of shadow-casting lights as determined by one of the
@@ -436,8 +455,13 @@ class RenderEngineGl final : public render::RenderEngine, private ShapeReifier {
     // Index into geometries_ containing the instance for a RenderMesh.
     int mesh_index{};
     geometry::internal::UvState uv_state{};
-    std::optional<geometry::internal::RenderMaterial> mesh_material{
-        std::nullopt};
+    std::optional<GlMaterial> mesh_material{std::nullopt};
+    // If true, `mesh_material` is a complete metallic-roughness material
+    // (e.g., from a glTF file), and the instance's ("pbr", *) properties are
+    // ignored. Otherwise, only `mesh_material`'s RenderMaterial quantities come
+    // from the mesh file and the remaining quantities come from each instance's
+    // properties.
+    bool material_is_complete{false};
   };
 
   // Forward declaration of the class that processes glTF files. We declare it
@@ -470,6 +494,30 @@ class RenderEngineGl final : public render::RenderEngine, private ShapeReifier {
   mutable std::array<std::unordered_map<BufferDim, RenderTarget>,
                      RenderType::kTypeCount>
       frame_buffers_;
+
+  // The high dynamic range (RGBA16F) render targets into which color images
+  // are rendered (prior to tone mapping into the kColor render targets). Like
+  // frame_buffers_, there is one per image size and they are recreated in
+  // clones.
+  mutable std::unordered_map<BufferDim, RenderTarget> hdr_frame_buffers_;
+
+  // Acquires (creating if necessary) the high dynamic range render target for
+  // the given camera, binding it and setting the viewport.
+  RenderTarget GetHdrRenderTarget(const render::RenderCameraCore& camera) const;
+
+  // The processed environment map (if any). The textures are shared by all
+  // clones.
+  std::shared_ptr<const EnvironmentMapTextures> environment_;
+
+  // The screen-space programs which draw the skybox (only if requested) and
+  // tone map the high dynamic range image into the output image. They are
+  // relinked in clones (see ShaderProgram for the rationale).
+  copyable_unique_ptr<ScreenPassProgram> skybox_pass_;
+  copyable_unique_ptr<ScreenPassProgram> tone_map_pass_;
+
+  // An empty vertex array object (per OpenGl context, so recreated in clones)
+  // used when drawing with the screen-pass programs.
+  GLuint screen_vertex_array_{0};
 
   // Shadow resources are per-engine (and recreated when cloning) so that
   // clones rendering concurrently never write the same maps.

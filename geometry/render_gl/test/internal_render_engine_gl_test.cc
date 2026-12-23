@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -34,6 +36,7 @@
 #include "drake/geometry/geometry_roles.h"
 #include "drake/geometry/read_gltf_to_memory.h"
 #include "drake/geometry/render/render_label.h"
+#include "drake/geometry/render_gl/internal_pbr.h"
 #include "drake/math/rigid_transform.h"
 #include "drake/math/rotation_matrix.h"
 #include "drake/systems/sensors/image.h"
@@ -109,6 +112,7 @@ using std::unique_ptr;
 using std::unordered_map;
 using systems::sensors::CameraInfo;
 using systems::sensors::ImageDepth32F;
+using systems::sensors::ImageGrey8U;
 using systems::sensors::ImageIo;
 using systems::sensors::ImageLabel16I;
 using systems::sensors::ImageRgba8U;
@@ -233,6 +237,55 @@ bool IsColorNear(const RgbaColor& expected, const RgbaColor& tested,
   return ::testing::AssertionFailure()
          << "At pixel " << p << "\n  Expected: " << expected
          << "\n  Found: " << tested << "\n  with tolerance: " << tolerance;
+}
+
+// RenderEngineGl's lighting is physically based (see the documentation of
+// RenderEngineGlParams). These helpers compute the colors it produces for the
+// simple configurations used in these tests: the default material
+// (metallic = 0, roughness = 1), no tone mapping, and illumination from white
+// directional light(s) with total `intensity`, where the direction to the light
+// and the direction to the camera coincide (e.g., the default "head lamp") and
+// the angle between the surface normal and that direction is θ.
+//
+// In that configuration, the half vector equals the light direction (h = l = v,
+// n⋅l = n⋅v = n⋅h = cos(θ), and v⋅h = 1). The diffuse term contributes
+// base⋅cos(θ)⋅intensity (with base in linear color). For roughness 1, the GGX
+// distribution is D = 1/π, the height-correlated Smith visibility term is
+// V = 1 / (4⋅cos(θ)), and the Fresnel term is F = F₀ = 0.04, so the specular
+// term contributes π⋅D⋅V⋅F⋅cos(θ)⋅intensity = 0.01⋅intensity, independent of θ.
+Vector3<double> LitRadiance(const Rgba& base, double intensity = 1.0,
+                            double cos_theta = 1.0) {
+  Vector3<double> result;
+  for (int i = 0; i < 3; ++i) {
+    result[i] = (SrgbToLinear(base.rgba()[i]) * cos_theta + 0.01) * intensity;
+  }
+  return result;
+}
+
+// Encodes linear radiance (per channel) as the image color RenderEngineGl
+// writes (no tone mapping, i.e., clamping), with the given alpha.
+RgbaColor EncodeRadiance(const Vector3<double>& radiance, double alpha = 1.0) {
+  auto encode = [](double linear) {
+    return static_cast<int>(
+        std::round(255 * LinearToSrgb(std::clamp(linear, 0.0, 1.0))));
+  };
+  return RgbaColor(encode(radiance[0]), encode(radiance[1]),
+                   encode(radiance[2]),
+                   static_cast<int>(std::round(alpha * 255)));
+}
+
+// The color of an opaque surface lit as described above.
+RgbaColor LitColor(const Rgba& base, double intensity = 1.0,
+                   double cos_theta = 1.0) {
+  return EncodeRadiance(LitRadiance(base, intensity, cos_theta));
+}
+
+// Overload for the test's color type.
+RgbaColor LitColor(const RgbaColor& base, double intensity = 1.0,
+                   double cos_theta = 1.0) {
+  return LitColor(
+      Rgba(base.r / 255.0, base.g / 255.0, base.b / 255.0, base.a / 255.0),
+      intensity, cos_theta);
 }
 
 // DO NOT PUT ANY TEST ABOVE THIS TEST!
@@ -528,8 +581,8 @@ class RenderEngineGlTest : public ::testing::Test {
 
   // Resets all expected values to the initial, default values.
   void ResetExpectations() {
-    expected_color_ = RgbaColor{kDefaultVisualColor};
-    expected_outlier_color_ = RgbaColor{kTerrainColor};
+    expected_color_ = LitColor(kDefaultVisualColor);
+    expected_outlier_color_ = LitColor(kTerrainColor);
     expected_outlier_depth_ = 3.0f;
     expected_object_depth_ = 2.0f;
     // We expect each test to explicitly set this.
@@ -570,7 +623,7 @@ class RenderEngineGlTest : public ::testing::Test {
     RigidTransformd X_WV{Vector3d{0, 0, p_WVo_z}};
     renderer->UpdatePoses(
         unordered_map<GeometryId, RigidTransformd>{{id, X_WV}});
-    expected_color_ = RgbaColor{default_color_};
+    expected_color_ = LitColor(default_color_);
   }
 
   // Performs the work to test the rendering with a shape centered in the
@@ -697,8 +750,8 @@ class RenderEngineGlTest : public ::testing::Test {
         "drake/geometry/render_gl/test/gl_fully_textured_pyramid_rendered.png");
   }
 
-  RgbaColor expected_color_{kDefaultVisualColor};
-  RgbaColor expected_outlier_color_{kTerrainColor};
+  RgbaColor expected_color_{LitColor(kDefaultVisualColor)};
+  RgbaColor expected_outlier_color_{LitColor(kTerrainColor)};
   float expected_outlier_depth_{kDefaultDistance};
   float expected_object_depth_{2.f};
   RenderLabel expected_label_;
@@ -940,14 +993,14 @@ TEST_F(RenderEngineGlTest, BoxTest) {
         //  within 1/255 on each channel). However, as I increase the scale
         //  factor from 1.5 to 3.5 to 10.5, the observed color stretches further
         //  into the red. This is clearly not an overly precise test.
-        expected_color_ = RgbaColor(135, 116, 15, 255);
+        expected_color_ = LitColor(RgbaColor(135, 116, 15, 255));
         // Quick proof that we're testing for a different color -- we're drawing
         // the red channel from our expected color.
         ASSERT_NE(kTextureColor.r(), expected_color_.r);
       } else {
         // Otherwise the expected is simply the texture color of box.png.
         expected_color_ =
-            RgbaColor(use_texture ? kTextureColor : default_color_);
+            LitColor(use_texture ? RgbaColor(kTextureColor) : default_color_);
       }
 
       SCOPED_TRACE(fmt::format("Box test - {} - scale {}",
@@ -964,7 +1017,8 @@ TEST_F(RenderEngineGlTest, SphereTest) {
     Init(X_WR_, true);
 
     PopulateSphereTest(renderer_.get(), use_texture);
-    expected_color_ = RgbaColor(use_texture ? kTextureColor : default_color_);
+    expected_color_ =
+        LitColor(use_texture ? RgbaColor(kTextureColor) : default_color_);
 
     SCOPED_TRACE(
         fmt::format("Sphere test {}", use_texture ? "textured" : "rgba"));
@@ -999,21 +1053,19 @@ TEST_F(RenderEngineGlTest, TransparentSphereTest) {
   // implementation in Xvfb seems to be a function alpha *squared*. So, we
   // formulate this test to pass if the resultant pixel has one of two possible
   // colors.
-  // In both cases, the resultant alpha will always be a full 255 (because the
+  // The blending happens in linear color space (prior to sRGB encoding). In
+  // both cases, the resultant alpha will always be a full 255 (because the
   // background is a full 255).
   auto blend = [](const Rgba& c1, const Rgba& c2, double alpha) {
-    const double r = c1.r() * alpha + c2.r() * (1 - alpha);
-    const double g = c1.g() * alpha + c2.g() * (1 - alpha);
-    const double b = c1.b() * alpha + c2.b() * (1 - alpha);
-    const double a = std::max(c1.a(), c2.a());
-    return Rgba{r, g, b, a};
+    return EncodeRadiance(LitRadiance(c1) * alpha +
+                          LitRadiance(c2) * (1 - alpha));
   };
   const double linear_factor = int_alpha / 255.0;
-  const RgbaColor expect_linear{
-      blend(kDefaultVisualColor, kTerrainColor, linear_factor)};
+  const RgbaColor expect_linear =
+      blend(kDefaultVisualColor, kTerrainColor, linear_factor);
   const double quad_factor = linear_factor * (-linear_factor + 2);
-  const RgbaColor expect_quad{
-      blend(kDefaultVisualColor, kTerrainColor, quad_factor)};
+  const RgbaColor expect_quad =
+      blend(kDefaultVisualColor, kTerrainColor, quad_factor);
 
   const ScreenCoord inlier = GetInlier(intrinsics);
   const RgbaColor at_pixel(color.at(inlier.x, inlier.y));
@@ -1066,7 +1118,7 @@ TEST_F(RenderEngineGlTest, FullyTransparentGeometryDoesNotOccludeColor) {
   const ColorRenderCamera camera(depth_camera_.core(), FLAGS_show_window);
   renderer_->RenderColorImage(camera, &color_);
 
-  EXPECT_TRUE(CompareColor(kDefaultVisualColor, color_,
+  EXPECT_TRUE(CompareColor(LitColor(kDefaultVisualColor), color_,
                            GetInlier(camera.core().intrinsics())));
 }
 
@@ -1108,7 +1160,8 @@ TEST_F(RenderEngineGlTest, DeformableTest) {
     const GeometryId id = GeometryId::get_new_id();
     renderer_->RegisterDeformableVisual(id, render_meshes, material);
 
-    expected_color_ = use_texture ? RgbaColor(kTextureColor) : default_color_;
+    expected_color_ =
+        LitColor(use_texture ? RgbaColor(kTextureColor) : default_color_);
 
     SCOPED_TRACE(
         fmt::format("Deformable test -- has texture: {}", use_texture));
@@ -1166,18 +1219,13 @@ TEST_F(RenderEngineGlTest, DeformableTest) {
       new_nhat_W.row(r) = Vector3d(1, 0, 1).normalized();
     }
 
-    // With the prescribed normals, we expect to see rgb values scaled by
-    // cos(π/4). We also expect the object depth to increase by 0.5 as we
-    // translate all vertices in the -z direction by 0.5.
+    // With the prescribed normals, we expect to see the diffuse reflection
+    // scaled by cos(π/4). We also expect the object depth to increase by 0.5 as
+    // we translate all vertices in the -z direction by 0.5.
     ResetExpectations();
-    RgbaColor original_color =
-        use_texture ? RgbaColor(kTextureColor) : default_color_;
-    const Vector3d original_rgb(original_color.r, original_color.g,
-                                original_color.b);
-    const Vector3d expected_rgb = original_rgb * std::cos(M_PI / 4.0);
-    expected_color_ = RgbaColor(static_cast<int>(expected_rgb[0]),
-                                static_cast<int>(expected_rgb[1]),
-                                static_cast<int>(expected_rgb[2]), 255);
+    expected_color_ =
+        LitColor(use_texture ? RgbaColor(kTextureColor) : default_color_, 1.0,
+                 std::cos(M_PI / 4.0));
     expected_label_ = deformable_label;
     expected_object_depth_ += 0.5;
 
@@ -1302,7 +1350,8 @@ TEST_F(RenderEngineGlTest, CylinderTest) {
         unordered_map<GeometryId, RigidTransformd>{{id, X_WV}});
 
     SCOPED_TRACE("Cylinder test");
-    expected_color_ = RgbaColor(use_texture ? kTextureColor : default_color_);
+    expected_color_ =
+        LitColor(use_texture ? RgbaColor(kTextureColor) : default_color_);
     PerformCenterShapeTest(renderer_.get());
   }
 }
@@ -1392,7 +1441,8 @@ TEST_F(RenderEngineGlTest, MeshTest) {
     renderer_->UpdatePoses(unordered_map<GeometryId, RigidTransformd>{
         {id, RigidTransformd::Identity()}});
 
-    expected_color_ = use_texture ? RgbaColor(kTextureColor) : default_color_;
+    expected_color_ =
+        LitColor(use_texture ? RgbaColor(kTextureColor) : default_color_);
     SCOPED_TRACE("Mesh test");
     PerformCenterShapeTest(renderer_.get());
 
@@ -1471,7 +1521,17 @@ TEST_F(RenderEngineGlTest, NonUniformScale) {
                      out_dir / fmt::format("{}_scale_color.png", stem));
     }
 
-    EXPECT_EQ(ref_color, scale_color);
+    // The two meshes produce normals that differ by floating-point rounding;
+    // the shaded colors can differ by a single unit in a handful of pixels.
+    ASSERT_EQ(ref_color.size(), scale_color.size());
+    Eigen::Map<const VectorX<uint8_t>> ref_data(ref_color.at(0, 0),
+                                                ref_color.size());
+    Eigen::Map<const VectorX<uint8_t>> scale_data(scale_color.at(0, 0),
+                                                  scale_color.size());
+    const auto differences =
+        (ref_data.cast<int>() - scale_data.cast<int>()).array().abs();
+    EXPECT_LE(differences.maxCoeff(), 1);
+    EXPECT_LE((differences > 0).count(), 100);
   }
 }
 
@@ -1760,12 +1820,14 @@ TEST_F(RenderEngineGlTest, GltfConfigureIndexBufferErrors) {
 // Tests RenderEngineGl's handling of embedded textures:
 //
 //  - An embedded texture for baseColorTexture gets used.
-//  - Unused textures don't get handled at all.
+//  - The external base color texture (no longer referenced) doesn't get
+//    handled at all.
 //
 // We'll replace the reference to an external base color texture with an
 // embedded texture representation of the same image and then confirm a) that we
-// get the same rendered image and b) the only image included in the engine's
-// texture library is the embedded image.
+// get the same rendered image and b) the engine's texture library contains the
+// embedded image in place of the external base color image (the other material
+// maps are still external).
 //
 // Note: external images are implicitly tested in every other glTF test as the
 // renderings require the external image and its correct application.
@@ -1829,12 +1891,19 @@ TEST_F(RenderEngineGlTest, GltfEmbeddedTextures) {
 
   RenderEngineGlTester tester(renderer_.get());
   const TextureLibrary& library = tester.texture_library();
-  // We only have a single texture in the library. The embedded image we expect.
-  // Also, we didn't copy any of the external textures to the temp directory;
-  // if we'd tried using them, we would've had a file access violation.
-  ASSERT_EQ(ssize(library.textures()), 1);
-  ASSERT_TRUE(library.textures().begin()->first.starts_with(
-      TextureLibrary::InMemoryPrefix()));
+  // We have four textures in the library: the embedded base color image and
+  // the three remaining external maps (emissive, normal, and
+  // occlusion-metallic-roughness).
+  ASSERT_EQ(ssize(library.textures()), 4);
+  int embedded_count = 0;
+  for (const auto& [name, _] : library.textures()) {
+    if (name.starts_with(TextureLibrary::InMemoryPrefix())) {
+      ++embedded_count;
+    } else {
+      EXPECT_FALSE(name.ends_with("base_color.png")) << name;
+    }
+  }
+  EXPECT_EQ(embedded_count, 1);
 }
 
 // Tests RenderEngineGl's node selection heuristics.
@@ -2012,11 +2081,15 @@ TEST_F(RenderEngineGlTest, GltfVertexAttributes) {
       color_info["texCoord"] = 1;
     }
   });
-  // Registering it is not a problem. But no textures got registered.
+  // Registering it is not a problem. But the base color texture didn't get
+  // registered (the other three maps did).
   EXPECT_NO_THROW(InitAndRegisterMesh(wrong_uv_set));
-  ASSERT_EQ(
-      ssize(RenderEngineGlTester(renderer_.get()).texture_library().textures()),
-      0);
+  const TextureLibrary& library =
+      RenderEngineGlTester(renderer_.get()).texture_library();
+  ASSERT_EQ(ssize(library.textures()), 3);
+  for (const auto& [name, _] : library.textures()) {
+    EXPECT_FALSE(name.ends_with("base_color.png")) << name;
+  }
 }
 
 // Tests that the material heuristic is applied if the glTF mesh doesn't
@@ -2067,11 +2140,18 @@ TEST_F(RenderEngineGlTest, GltfBaseline) {
   {
     SCOPED_TRACE("baseline");
     RenderAndCompareAgainstRef("gltf_baseline");
-    // The only texture type currently supported is the base color.
+    // All four of the pyramid's material maps are used.
     RenderEngineGlTester tester(renderer_.get());
     const TextureLibrary& library = tester.texture_library();
-    ASSERT_EQ(ssize(library.textures()), 1);
-    ASSERT_TRUE(library.textures().begin()->first.ends_with("base_color.png"));
+    ASSERT_EQ(ssize(library.textures()), 4);
+    for (const char* suffix :
+         {"base_color.png", "emissive.png", "normal.png", "omr.png"}) {
+      int count = 0;
+      for (const auto& [name, _] : library.textures()) {
+        if (name.ends_with(suffix)) ++count;
+      }
+      EXPECT_EQ(count, 1) << suffix;
+    }
   }
 
   {
@@ -2122,10 +2202,11 @@ TEST_F(RenderEngineGlTest, GltfOpenGlBufferReuse) {
 TEST_F(RenderEngineGlTest, MultiMaterialObj) {
   struct Face {
     // The expected *illuminated* material color. The simple illumination model
-    // guarantees that the rendered color should be that of the material --
-    // either the given Kd value or the product of Kd and the map color at the
-    // test location.
-    Rgba rendered_color;
+    // guarantees that the rendered color should be that of the lit material
+    // (see LitColor()) -- whose base color is either the given Kd value or the
+    // product of Kd and the map color at the test location (the product is
+    // formed in linear color space).
+    RgbaColor rendered_color;
     RotationMatrixd rotation;
     std::string name;
   };
@@ -2159,24 +2240,35 @@ TEST_F(RenderEngineGlTest, MultiMaterialObj) {
   renderer_->RegisterVisual(id, mesh, material, RigidTransformd::Identity(),
                             true /* needs update */);
 
+  // The lit color of a base color formed by modulating the texture's color
+  // with the tint.
+  auto tinted = [&texture_tint](const Rgba& texture_color) {
+    // LitRadiance() includes a constant specular term for each light; we
+    // remove it from the tint's radiance to get its pure (linear) base color.
+    const Vector3d tint = LitRadiance(texture_tint) - Vector3d::Constant(0.01);
+    const Vector3d texture =
+        LitRadiance(texture_color) - Vector3d::Constant(0.01);
+    return EncodeRadiance(tint.cwiseProduct(texture) +
+                          Vector3d::Constant(0.01));
+  };
   // We already know alpha is included based on the FullyTransparent... test.
   const std::vector<Face> faces{
-      {.rendered_color = texture_tint * Rgba(0.016, 0.945, 0.129),
+      {.rendered_color = tinted(Rgba(0.016, 0.945, 0.129)),
        .rotation = RotationMatrixd(),
        .name = "green"},
-      {.rendered_color = Rgba(0.8, 0.359, 0.023),
+      {.rendered_color = LitColor(Rgba(0.8, 0.359, 0.023)),
        .rotation = RotationMatrixd::MakeXRotation(M_PI / 2),
        .name = "orange"},
-      {.rendered_color = texture_tint * Rgba(0.945, 0.016, 0.016),
+      {.rendered_color = tinted(Rgba(0.945, 0.016, 0.016)),
        .rotation = RotationMatrixd::MakeXRotation(M_PI),
        .name = "red"},
-      {.rendered_color = texture_tint * Rgba(0.098, 0.016, 0.945),
+      {.rendered_color = tinted(Rgba(0.098, 0.016, 0.945)),
        .rotation = RotationMatrixd::MakeXRotation(-M_PI / 2),
        .name = "blue"},
-      {.rendered_color = Rgba(0.799, 0.8, 0),
+      {.rendered_color = LitColor(Rgba(0.799, 0.8, 0)),
        .rotation = RotationMatrixd::MakeYRotation(-M_PI / 2),
        .name = "yellow"},
-      {.rendered_color = Rgba(0.436, 0, 0.8),
+      {.rendered_color = LitColor(Rgba(0.436, 0, 0.8)),
        .rotation = RotationMatrixd::MakeYRotation(M_PI / 2),
        .name = "purple"},
   };
@@ -2207,7 +2299,7 @@ TEST_F(RenderEngineGlTest, MultiMaterialObj) {
 
   // Confirm all parts get removed when removing the geometry.
   gl_clone->RemoveGeometry(id);
-  expected_color_ = kTerrainColor;
+  expected_color_ = LitColor(kTerrainColor);
   expected_object_depth_ = expected_outlier_depth_;
   expected_label_ = expected_outlier_label_;
   for (const auto& face : faces) {
@@ -2623,7 +2715,7 @@ TEST_F(RenderEngineGlTest, DefaultProperties_RenderLabel) {
 
   DRAKE_EXPECT_NO_THROW(populate_default_sphere(&renderer));
   expected_label_ = RenderLabel::kDontCare;
-  expected_color_ = RgbaColor(renderer.parameters().default_diffuse);
+  expected_color_ = LitColor(renderer.parameters().default_diffuse);
 
   PerformCenterShapeTest(&renderer);
 }
@@ -2852,24 +2944,27 @@ TEST_F(RenderEngineGlTest, FallbackLight) {
   // The reduced exposure due to the 45-degree angle between all visible face
   // normals and the light direction.
   const double half_sqrt2 = std::sqrt(2.0) / 2;
-  const Rgba reduced_color(test_color.r() * half_sqrt2,
-                           test_color.g() * half_sqrt2,
-                           test_color.b() * half_sqrt2);
+  const RgbaColor reduced_color = LitColor(test_color, 1.0, half_sqrt2);
 
   struct Config {
     RigidTransformd X_WR;
     RgbaColor expected_color;
     std::string description;
+    double tolerance{kColorPixelTolerance};
   };
   const std::vector<Config> configs{
       {.X_WR = RigidTransformd(RotationMatrixd::MakeXRotation(M_PI),
                                X_WB.translation() + Vector3d(0, 0, 1.1)),
-       .expected_color = test_color,
+       .expected_color = LitColor(test_color),
        .description = "View A"},
       {.X_WR = RigidTransformd(RotationMatrixd::MakeXRotation(-3 * M_PI / 4),
                                X_WB.translation() + Vector3d(0, -2, 2)),
        .expected_color = reduced_color,
-       .description = "View B"}};
+       .description = "View B",
+       // The headlamp is directional, so away from the image center the view
+       // direction is no longer aligned with the light direction and the
+       // (small) specular contribution varies slightly across the image.
+       .tolerance = 4}};
   for (const auto& config : configs) {
     SCOPED_TRACE(config.description);
     renderer.UpdateViewpoint(config.X_WR);
@@ -2887,7 +2982,7 @@ TEST_F(RenderEngineGlTest, FallbackLight) {
     for (int c = 0; c < image.width(); ++c) {
       for (int r : {0, mid_height}) {
         RgbaColor dut(image.at(c, r));
-        if (!IsColorNear(dut, config.expected_color)) {
+        if (!IsColorNear(dut, config.expected_color, config.tolerance)) {
           EXPECT_EQ(dut, config.expected_color)
               << "image color: " << dut << "\n"
               << "expected color: " << config.expected_color << "\n"
@@ -2932,10 +3027,16 @@ TEST_F(RenderEngineGlTest, SingleLight) {
   const int cy = image.height() / 2;
 
   const Rgba light_color(0.25, 0.5, 0.75);
-  const Rgba modulated_color = kTerrainColor * light_color;
-  const Rgba low_intensity_color(kTerrainColor.r() * 0.1,
-                                 kTerrainColor.g() * 0.1,
-                                 kTerrainColor.b() * 0.1);  // Alpha = 1.0.
+  // Light color modulates the lit radiance in linear color space.
+  const Vector3d light_linear(SrgbToLinear(light_color.r()),
+                              SrgbToLinear(light_color.g()),
+                              SrgbToLinear(light_color.b()));
+  const RgbaColor modulated_color =
+      EncodeRadiance(LitRadiance(kTerrainColor).cwiseProduct(light_linear));
+  // The terrain lit by a light whose irradiance has been scaled by `scale`.
+  auto scaled = [](double scale) {
+    return LitColor(kTerrainColor, scale);
+  };
 
   // We'll omit the light type to save space, setting it once in the test loop.
 
@@ -2954,7 +3055,7 @@ TEST_F(RenderEngineGlTest, SingleLight) {
                  // If you show the window for spotlight images, the spotlight
                  // circle will exactly fit from image top to bottom.
                  .cone_angle = 22.5},
-       .expected_color = kTerrainColor,
+       .expected_color = LitColor(kTerrainColor),
        .description = "Baseline posed in camera"},
       {.light = {.color = Rgba(1, 1, 1),
                  .attenuation_values = {1, 0, 0},
@@ -2963,7 +3064,7 @@ TEST_F(RenderEngineGlTest, SingleLight) {
                  .intensity = 1.0,
                  .direction = {0, 0, -2},
                  .cone_angle = 22.5},
-       .expected_color = kTerrainColor,
+       .expected_color = LitColor(kTerrainColor),
        // Should be identical to the baseline image.
        .description = "Baseline posed in camera"},
       {.light = {.color = Rgba(1, 1, 1),
@@ -2980,19 +3081,19 @@ TEST_F(RenderEngineGlTest, SingleLight) {
        .expected_color = modulated_color,
        .description = "Non-white light color"},
       {.light = {.intensity = 0.1, .cone_angle = 22.5},
-       .expected_color = kTerrainColor.scale_rgb(0.1),
+       .expected_color = scaled(0.1),
        .description = "Low intensity"},
       {.light = {.intensity = 3.0, .cone_angle = 22.5},
-       .expected_color = kTerrainColor.scale_rgb(3),
+       .expected_color = scaled(3),
        .description = "High intensity"},
       {.light = {.attenuation_values = {2, 0, 0}, .cone_angle = 22.5},
-       .expected_color = kTerrainColor.scale_rgb(0.5),
+       .expected_color = scaled(0.5),
        .description = "Non-unit constant attenuation"},
       {.light = {.attenuation_values = {0, 1, 0}, .cone_angle = 22.5},
-       .expected_color = kTerrainColor.scale_rgb(1 / dist),
+       .expected_color = scaled(1 / dist),
        .description = "Linear attenuation"},
       {.light = {.attenuation_values = {0, 0, 1}, .cone_angle = 22.5},
-       .expected_color = kTerrainColor.scale_rgb(1 / (dist * dist)),
+       .expected_color = scaled(1 / (dist * dist)),
        .description = "Quadratic attenuation"},
       {.light = {.cone_angle = 0},
        .expected_color = Rgba(0, 0, 0),
@@ -3054,7 +3155,7 @@ TEST_F(RenderEngineGlTest, MultiLights) {
   EXPECT_NO_THROW(renderer.RenderColorImage(camera, &image));
 
   const RgbaColor test_color(image.at(cx, cy));
-  const RgbaColor expected_color = kTerrainColor.scale_rgb(0.75);
+  const RgbaColor expected_color = LitColor(kTerrainColor, 0.75);
   EXPECT_TRUE(IsColorNear(test_color, expected_color))
       << "  test color: " << test_color << "\n"
       << "  expected color: " << expected_color;
@@ -3730,7 +3831,7 @@ AdjacentPixel Compare(const typename ImageDepth32F::T* curr_pixel,
 
 AdjacentPixel Compare(const typename ImageRgba8U::T* curr_pixel,
                       const typename ImageRgba8U::T* next_pixel) {
-  const RgbaColor ground(kTerrainColor);
+  const RgbaColor ground = LitColor(kTerrainColor);
   const RgbaColor curr(curr_pixel);
   const RgbaColor next(next_pixel);
 
@@ -4041,6 +4142,433 @@ TEST_F(RenderEngineGlTest, IntrinsicsAndRenderProperties) {
                                 ImageTraits<PixelType::kDepth32F>::kTooClose,
                                 0.0));
   }
+}
+
+// Writes a uniformly colored, sRGB-encoded equirectangular PNG image to the
+// given path and returns the path.
+std::string WriteUniformEnvironmentMap(const fs::path& path, uint8_t value) {
+  ImageRgba8U image(64, 32);
+  for (int r = 0; r < image.height(); ++r) {
+    for (int c = 0; c < image.width(); ++c) {
+      uint8_t* pixel = image.at(c, r);
+      pixel[0] = pixel[1] = pixel[2] = value;
+      pixel[3] = 255;
+    }
+  }
+  ImageIo{}.Save(image, path);
+  return path.string();
+}
+
+// Confirms that the environment map is oriented as documented (and consistent
+// with RenderEngineVtk) by looking at the skybox in six directions. We use the
+// "six color room" whose walls are red (+Wx), green (+Wy), blue (+Wz), cyan
+// (-Wx), yellow (-Wy), and magenta (-Wz). We also confirm that the
+// environment illuminates geometry, that the skybox can be disabled, and that
+// clones render identically.
+TEST_F(RenderEngineGlTest, EnvironmentMapOrientation) {
+  struct Config {
+    std::string description;
+    RotationMatrixd R_WC;
+    RgbaColor bg_color;
+    // The color of the wall behind the camera.
+    RgbaColor behind_color;
+    bool skybox{true};
+    bool render_clone{false};
+  };
+
+  const std::string hdr_path =
+      FindResourceOrThrow("drake/geometry/test/env_256_six_color_room.hdr");
+
+  // 45-degree vertical field of view.
+  const ColorRenderCamera camera(depth_camera_.core(), FLAGS_show_window);
+  // The camera is three meters removed from the sphere. As we change camera
+  // orientation, we'll rotate the camera around the origin at this fixed
+  // distance.
+  const Vector3d p_WC_C(0, 0, -3);
+  ImageRgba8U image(camera.core().intrinsics().width(),
+                    camera.core().intrinsics().height());
+  // Center pixel -- middle of the sphere.
+  const int cx = image.width() / 2;
+  const int cy = image.height() / 2;
+  // Edge pixel -- so we can see the background.
+  const int ex = 10;
+  const int ey = 10;
+
+  // A white, rough dielectric sphere which reflects the environment's
+  // illumination.
+  const Sphere sphere{0.5};
+  PerceptionProperties material;
+  material.AddProperty("label", "id", RenderLabel::kDontCare);
+  material.AddProperty("phong", "diffuse", Rgba(1, 1, 1));
+
+  const RgbaColor red(255, 0, 0, 255);
+  const RgbaColor green(0, 255, 0, 255);
+  const RgbaColor blue(0, 0, 255, 255);
+  const RgbaColor cyan(0, 255, 255, 255);
+  const RgbaColor magenta(255, 0, 255, 255);
+  const RgbaColor yellow(255, 255, 0, 255);
+  const std::vector<Config> configs{
+      {.description = "Facing +Wz",
+       .R_WC = RotationMatrixd(),
+       .bg_color = blue,
+       .behind_color = magenta},
+      {.description = "Facing +Wz; no skybox",
+       .R_WC = RotationMatrixd(),
+       .bg_color = RgbaColor(RenderEngineGlParams().default_clear_color),
+       .behind_color = magenta,
+       .skybox = false},
+      {.description = "Facing +Wz; clone",
+       .R_WC = RotationMatrixd(),
+       .bg_color = blue,
+       .behind_color = magenta,
+       .render_clone = true},
+      {.description = "Facing -Wz",
+       .R_WC = RotationMatrixd::MakeXRotation(M_PI),
+       .bg_color = magenta,
+       .behind_color = blue},
+      {.description = "Facing +Wy",
+       .R_WC = RotationMatrixd::MakeXRotation(M_PI / 2),
+       .bg_color = green,
+       .behind_color = yellow},
+      {.description = "Facing -Wy",
+       .R_WC = RotationMatrixd::MakeXRotation(-M_PI / 2),
+       .bg_color = yellow,
+       .behind_color = green},
+      {.description = "Facing +Wx",
+       .R_WC = RotationMatrixd::MakeYRotation(M_PI / 2),
+       .bg_color = red,
+       .behind_color = cyan},
+      {.description = "Facing -Wx",
+       .R_WC = RotationMatrixd::MakeYRotation(-M_PI / 2),
+       .bg_color = cyan,
+       .behind_color = red},
+  };
+
+  for (const auto& config : configs) {
+    SCOPED_TRACE(config.description);
+    RenderEngineGl renderer(RenderEngineGlParams{
+        .environment_map =
+            EnvironmentMap{.skybox = config.skybox,
+                           .texture = EquirectangularMap{.path = hdr_path}}});
+    const RigidTransformd X_WR(config.R_WC, config.R_WC * p_WC_C);
+    InitializeRenderer(X_WR, false /* add terrain */, &renderer);
+    renderer.RegisterVisual(GeometryId::get_new_id(), sphere, material,
+                            RigidTransformd::Identity(),
+                            false /* needs update */);
+
+    RenderEngine* renderer_ptr = &renderer;
+    std::unique_ptr<RenderEngine> clone;
+    if (config.render_clone) {
+      clone = renderer.Clone();
+      renderer_ptr = clone.get();
+    }
+    EXPECT_NO_THROW(renderer_ptr->RenderColorImage(camera, &image));
+
+    EXPECT_TRUE(CompareColor(config.bg_color, image, ScreenCoord{ex, ey}));
+
+    // The sphere's center faces the camera; it is illuminated by the wall
+    // behind the camera and the four side walls. Rather than predicting the
+    // exact color, we confirm that the dominant contribution comes from the
+    // wall behind the camera: every channel that is lit in that wall's color
+    // exceeds every channel that is not.
+    const RgbaColor sphere_color(image.at(cx, cy));
+    const std::array<int, 3> behind_rgb{
+        config.behind_color.r, config.behind_color.g, config.behind_color.b};
+    const std::array<int, 3> sphere_rgb{sphere_color.r, sphere_color.g,
+                                        sphere_color.b};
+    int min_lit = 255;
+    int max_unlit = 0;
+    for (int i = 0; i < 3; ++i) {
+      if (behind_rgb[i] > 0) {
+        min_lit = std::min(min_lit, sphere_rgb[i]);
+      } else {
+        max_unlit = std::max(max_unlit, sphere_rgb[i]);
+      }
+    }
+    EXPECT_GT(min_lit, max_unlit) << sphere_color;
+  }
+}
+
+// Confirms that the skybox and the environment's illumination are radiometric
+// reproductions of the environment map. With a uniform environment of
+// radiance L (and no tone mapping):
+//
+//  - the skybox shows L (re-encoding the LDR map's sRGB value),
+//  - a smooth metal mirror reflects L, and
+//  - a rough, white dielectric reflects L⋅(1 + F₀⋅a + b), where (a, b) is the
+//    split-sum specular scale and bias for n̂⋅v = 1 and roughness 1.
+//
+// Also confirms that environment_intensity scales all of it.
+TEST_F(RenderEngineGlTest, EnvironmentMapFurnace) {
+  constexpr uint8_t kValue = 100;
+  const std::string map_path =
+      WriteUniformEnvironmentMap(temp_dir_ / "uniform.png", kValue);
+  const double L = SrgbToLinear(kValue / 255.0f);
+
+  const ColorRenderCamera camera(depth_camera_.core(), FLAGS_show_window);
+  ImageRgba8U image(camera.core().intrinsics().width(),
+                    camera.core().intrinsics().height());
+  const ScreenCoord center{image.width() / 2, image.height() / 2};
+  const ScreenCoord edge{10, 10};
+  const RigidTransformd X_WR(Vector3d(0, 0, -3));
+
+  // The DFG table entry nearest n̂⋅v = 1 and roughness = 1.
+  const int kDfgSize = 64;
+  const Eigen::Vector2f dfg =
+      ComputeDfgTable(kDfgSize, 512).at(kDfgSize * kDfgSize - 1);
+  const double rough_scale = 1 + 0.04 * dfg.x() + dfg.y();
+
+  for (const double intensity : {1.0, 0.5}) {
+    SCOPED_TRACE(fmt::format("intensity = {}", intensity));
+    RenderEngineGl renderer(RenderEngineGlParams{
+        .environment_map =
+            EnvironmentMap{.texture = EquirectangularMap{.path = map_path}},
+        .environment_intensity = intensity});
+    InitializeRenderer(X_WR, false /* add terrain */, &renderer);
+
+    PerceptionProperties material;
+    material.AddProperty("label", "id", RenderLabel::kDontCare);
+    material.AddProperty("phong", "diffuse", Rgba(1, 1, 1));
+    const GeometryId rough_id = GeometryId::get_new_id();
+    renderer.RegisterVisual(rough_id, Sphere(0.5), material,
+                            RigidTransformd::Identity(), true);
+
+    renderer.RenderColorImage(camera, &image);
+    EXPECT_TRUE(CompareColor(EncodeRadiance(Vector3d::Constant(L * intensity)),
+                             image, edge));
+    EXPECT_TRUE(CompareColor(
+        EncodeRadiance(Vector3d::Constant(L * intensity * rough_scale)), image,
+        center, 2));
+
+    // Replace the sphere with a smooth metal sphere.
+    renderer.RemoveGeometry(rough_id);
+    material.AddProperty("pbr", "metallic", 1.0);
+    material.AddProperty("pbr", "roughness", 0.0);
+    renderer.RegisterVisual(GeometryId::get_new_id(), Sphere(0.5), material,
+                            RigidTransformd::Identity(), true);
+    renderer.RenderColorImage(camera, &image);
+    EXPECT_TRUE(CompareColor(EncodeRadiance(Vector3d::Constant(L * intensity)),
+                             image, center, 3));
+  }
+}
+
+// The environment map can be a JPEG image, too (with an arbitrary size).
+TEST_F(RenderEngineGlTest, EnvironmentMapJpeg) {
+  const std::string jpg_path =
+      FindResourceOrThrow("drake/geometry/test/env_256_brick_room.jpg");
+  RenderEngineGl renderer(RenderEngineGlParams{
+      .environment_map =
+          EnvironmentMap{.texture = EquirectangularMap{.path = jpg_path}}});
+  const ColorRenderCamera camera(depth_camera_.core(), FLAGS_show_window);
+  ImageRgba8U image(camera.core().intrinsics().width(),
+                    camera.core().intrinsics().height());
+  InitializeRenderer(RigidTransformd(Vector3d(0, 0, -3)), false, &renderer);
+  EXPECT_NO_THROW(renderer.RenderColorImage(camera, &image));
+  // The background is the brick room, not the clear color.
+  const RgbaColor clear(RenderEngineGlParams().default_clear_color);
+  EXPECT_FALSE(IsColorNear(RgbaColor(image.at(10, 10)), clear, 10));
+}
+
+// Without an environment map, the engine's lights are the only illumination.
+// An environment map without a texture is ignored (with a warning), so the
+// default headlamp remains.
+TEST_F(RenderEngineGlTest, EnvironmentMapNullTexture) {
+  RenderEngineGl renderer(RenderEngineGlParams{
+      .environment_map = EnvironmentMap{.texture = NullTexture{}}});
+  InitializeRenderer(X_WR_, true /* add terrain */, &renderer);
+  const ColorRenderCamera camera(depth_camera_.core(), FLAGS_show_window);
+  ImageRgba8U image(camera.core().intrinsics().width(),
+                    camera.core().intrinsics().height());
+  renderer.RenderColorImage(camera, &image);
+  EXPECT_TRUE(CompareColor(LitColor(kTerrainColor), image,
+                           ScreenCoord{image.width() / 2, 10}));
+}
+
+// The parameters are validated on construction.
+TEST_F(RenderEngineGlTest, ParameterValidation) {
+  DRAKE_EXPECT_THROWS_MESSAGE(
+      RenderEngineGl(RenderEngineGlParams{.tone_mapping = "bogus"}),
+      ".*tone_mapping value 'bogus'.*");
+  DRAKE_EXPECT_THROWS_MESSAGE(
+      RenderEngineGl(RenderEngineGlParams{.exposure = 0}),
+      ".*exposure must be positive.*");
+  DRAKE_EXPECT_THROWS_MESSAGE(
+      RenderEngineGl(RenderEngineGlParams{.environment_intensity = -1}),
+      ".*environment_intensity must be non-negative.*");
+  DRAKE_EXPECT_THROWS_MESSAGE(
+      RenderEngineGl(RenderEngineGlParams{
+          .environment_map =
+              EnvironmentMap{
+                  .texture = EquirectangularMap{.path = "/no/such/file.hdr"}}}),
+      ".*/no/such/file.hdr.*");
+  DRAKE_EXPECT_THROWS_MESSAGE(
+      RenderEngineGl(RenderEngineGlParams{
+          .environment_map =
+              EnvironmentMap{.texture =
+                                 EquirectangularMap{.path = "image.tiff"}}}),
+      ".*image.tiff.*");
+}
+
+// The tone mapping operators and exposure are applied to the rendered
+// radiance. For each operator, we render a head-on lit box at several
+// exposures and compare against a reference implementation of the operator.
+TEST_F(RenderEngineGlTest, ToneMapping) {
+  using Fn = std::function<Vector3d(const Vector3d&)>;
+  const Fn none = [](const Vector3d& x) {
+    return x;
+  };
+  const Fn reinhard = [](const Vector3d& x) {
+    return Vector3d(x.array() / (1.0 + x.array()));
+  };
+  const Fn aces = [](const Vector3d& x) {
+    const auto a = x.array();
+    return Vector3d((a * (2.51 * a + 0.03)) / (a * (2.43 * a + 0.59) + 0.14));
+  };
+  const Fn neutral = [](const Vector3d& input) {
+    Vector3d color = input;
+    const double start_compression = 0.8 - 0.04;
+    const double desaturation = 0.15;
+    const double x = color.minCoeff();
+    const double offset = x < 0.08 ? x - 6.25 * x * x : 0.04;
+    color.array() -= offset;
+    const double peak = color.maxCoeff();
+    if (peak < start_compression) return color;
+    const double d = 1.0 - start_compression;
+    const double new_peak = 1.0 - d * d / (peak + d - start_compression);
+    color *= new_peak / peak;
+    const double g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
+    return Vector3d((1 - g) * color + g * Vector3d::Constant(new_peak));
+  };
+  const Fn agx = [](const Vector3d& input) {
+    Eigen::Matrix3d agx_mat;
+    agx_mat << 0.842479062253094, 0.0784335999999992, 0.0792237451477643,
+        0.0423282422610123, 0.878468636469772, 0.0791661274605434,
+        0.0423756549057051, 0.0784336, 0.879142973793104;
+    Eigen::Matrix3d agx_mat_inv;
+    agx_mat_inv << 1.19687900512017, -0.0980208811401368, -0.0990297440797205,
+        -0.0528968517574562, 1.15190312990417, -0.0989611768448433,
+        -0.0529716355144438, -0.0980434501171241, 1.15107367264116;
+    const double min_ev = -12.47393;
+    const double max_ev = 4.026069;
+    Vector3d x = agx_mat * input;
+    for (int i = 0; i < 3; ++i) {
+      x[i] = std::clamp(std::log2(std::max(x[i], 1e-10)), min_ev, max_ev);
+      x[i] = (x[i] - min_ev) / (max_ev - min_ev);
+      const double x2 = x[i] * x[i];
+      const double x4 = x2 * x2;
+      x[i] = 15.5 * x4 * x2 - 40.14 * x4 * x[i] + 31.96 * x4 -
+             6.868 * x2 * x[i] + 0.4298 * x2 + 0.1191 * x[i] - 0.00232;
+    }
+    x = agx_mat_inv * x;
+    for (int i = 0; i < 3; ++i) x[i] = std::pow(std::max(x[i], 0.0), 2.2);
+    return x;
+  };
+
+  const std::vector<std::pair<std::string, Fn>> operators{
+      {"none", none},
+      {"reinhard", reinhard},
+      {"aces", aces},
+      {"khronos_pbr_neutral", neutral},
+      {"agx", agx}};
+
+  const ColorRenderCamera camera(depth_camera_.core(), FLAGS_show_window);
+  ImageRgba8U image(camera.core().intrinsics().width(),
+                    camera.core().intrinsics().height());
+  const ScreenCoord center{image.width() / 2, image.height() / 2};
+
+  for (const auto& [name, tone_map] : operators) {
+    for (const double exposure : {0.25, 1.0, 4.0}) {
+      SCOPED_TRACE(fmt::format("{} - exposure {}", name, exposure));
+      RenderEngineGl renderer(
+          RenderEngineGlParams{.default_clear_color = kBgColor,
+                               .exposure = exposure,
+                               .tone_mapping = name});
+      InitializeRenderer(X_WR_, false /* add terrain */, &renderer);
+      PerceptionProperties material;
+      material.AddProperty("label", "id", RenderLabel::kDontCare);
+      material.AddProperty("phong", "diffuse", kTerrainColor);
+      renderer.RegisterVisual(GeometryId::get_new_id(), Box(1, 1, 1), material,
+                              RigidTransformd::Identity(), false);
+      renderer.RenderColorImage(camera, &image);
+      const RgbaColor expected =
+          EncodeRadiance(tone_map(exposure * LitRadiance(kTerrainColor)));
+      EXPECT_TRUE(CompareColor(expected, image, center));
+      // The background is not tone mapped.
+      EXPECT_TRUE(CompareColor(RgbaColor(kBgColor), image, ScreenCoord{0, 0}));
+    }
+  }
+}
+
+// The ("pbr", "metallic") and ("pbr", "roughness") properties are applied.
+// Under the default headlamp (where, at the image center, the light, view, and
+// normal directions coincide):
+//
+//  - a rough, white metal has no diffuse reflection and its specular
+//    reflection is F₀⋅π⋅D⋅V⋅cos(θ) = 1 / 4 (see LitRadiance()).
+//  - a smooth dielectric has an extremely bright (saturated) highlight.
+TEST_F(RenderEngineGlTest, PbrMaterialProperties) {
+  const ColorRenderCamera camera(depth_camera_.core(), FLAGS_show_window);
+  ImageRgba8U image(camera.core().intrinsics().width(),
+                    camera.core().intrinsics().height());
+  const ScreenCoord center{image.width() / 2, image.height() / 2};
+
+  struct Config {
+    std::string description;
+    double metallic{};
+    double roughness{};
+    RgbaColor expected;
+  };
+  const std::vector<Config> configs{
+      {.description = "rough metal",
+       .metallic = 1,
+       .roughness = 1,
+       .expected = EncodeRadiance(Vector3d::Constant(0.25))},
+      {.description = "smooth dielectric",
+       .metallic = 0,
+       .roughness = 0,
+       .expected = RgbaColor(255, 255, 255, 255)},
+      {.description = "rough dielectric (the default material)",
+       .metallic = 0,
+       .roughness = 1,
+       .expected = LitColor(Rgba(1, 1, 1))}};
+  for (const auto& config : configs) {
+    SCOPED_TRACE(config.description);
+    RenderEngineGl renderer;
+    InitializeRenderer(X_WR_, false /* add terrain */, &renderer);
+    PerceptionProperties material;
+    material.AddProperty("label", "id", RenderLabel::kDontCare);
+    material.AddProperty("phong", "diffuse", Rgba(1, 1, 1));
+    material.AddProperty("pbr", "metallic", config.metallic);
+    material.AddProperty("pbr", "roughness", config.roughness);
+    renderer.RegisterVisual(GeometryId::get_new_id(), Box(10, 10, 1), material,
+                            RigidTransformd::Identity(), false);
+    renderer.RenderColorImage(camera, &image);
+    EXPECT_TRUE(CompareColor(config.expected, image, center));
+  }
+}
+
+// Greyscale textures are supported (and are interpreted as sRGB-encoded).
+TEST_F(RenderEngineGlTest, GreyTexture) {
+  constexpr uint8_t kValue = 150;
+  ImageGrey8U grey(16, 16, kValue);
+  const fs::path grey_path = temp_dir_ / "grey.png";
+  ImageIo{}.Save(grey, grey_path);
+
+  RenderEngineGl renderer;
+  InitializeRenderer(X_WR_, false /* add terrain */, &renderer);
+  PerceptionProperties material;
+  material.AddProperty("label", "id", RenderLabel::kDontCare);
+  material.AddProperty("phong", "diffuse", Rgba(1, 1, 1));
+  material.AddProperty("phong", "diffuse_map", grey_path.string());
+  renderer.RegisterVisual(GeometryId::get_new_id(), Box(10, 10, 1), material,
+                          RigidTransformd::Identity(), false);
+  const ColorRenderCamera camera(depth_camera_.core(), FLAGS_show_window);
+  ImageRgba8U image(camera.core().intrinsics().width(),
+                    camera.core().intrinsics().height());
+  renderer.RenderColorImage(camera, &image);
+  const double v = kValue / 255.0;
+  EXPECT_TRUE(CompareColor(LitColor(Rgba(v, v, v)), image,
+                           ScreenCoord{image.width() / 2, image.height() / 2}));
 }
 
 }  // namespace
